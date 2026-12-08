@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Sequoia-X nightly at 01:00 Asia/Shanghai
+
+[Timer]
+OnCalendar=*-*-* 01:00:00
+Persistent=true
+Timezone=Asia/Shanghai
+
+[Install]
+WantedBy=timers.target

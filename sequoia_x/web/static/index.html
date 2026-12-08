@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sequoia-X · A 股持股推荐看板</title>
+<script src="static/echarts.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a22; --panel2: #1c2230; --line: #2a3040;
+    --fg: #e6e9ef; --dim: #8b93a7; --up: #e5484d; --down: #2f9e6b; --accent: #4c8dff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px;
+    border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  header .sub { color: var(--dim); font-size: 12px; }
+  header select { margin-left: auto; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+  nav { display: flex; gap: 4px; padding: 10px 22px 0; border-bottom: 1px solid var(--line); background: var(--panel); }
+  nav button { background: none; border: none; color: var(--dim); padding: 8px 14px; cursor: pointer;
+    border-bottom: 2px solid transparent; font-size: 14px; }
+  nav button.active { color: var(--fg); border-bottom-color: var(--accent); }
+  main { padding: 18px 22px 60px; }
+  .tab { display: none; } .tab.active { display: block; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi .label { color: var(--dim); font-size: 12px; }
+  .kpi .value { font-size: 22px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .pos { color: var(--up); } .neg { color: var(--down); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  .panel h3 { margin: 0 0 10px; font-size: 13px; color: var(--dim); font-weight: 500; }
+  .chart { width: 100%; height: 320px; }
+  .chart.sm { height: 240px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--dim); font-weight: 500; position: sticky; top: 0; background: var(--panel); }
+  tbody tr:hover { background: var(--panel2); }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; background: var(--panel2);
+    color: var(--dim); font-size: 11px; margin-right: 4px; }
+  .filters { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .filters input, .filters select, .filters button { background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+  .filters button { cursor: pointer; }
+  .note { color: var(--dim); font-size: 12px; }
+  .warn { background: #2a1d12; border: 1px solid #5a3a17; color: #f0c28a; padding: 10px 12px;
+    border-radius: 8px; font-size: 13px; margin-bottom: 14px; }
+  .plan-card { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--panel); margin-bottom: 12px; }
+  .plan-card h2 { margin: 0 0 8px; font-size: 16px; }
+  .muted { color: var(--dim); }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Sequoia-X · A 股持股推荐看板</h1>
+    <div class="sub">沪深主板 · 本地数据 · 仅供研究，不构成投资建议</div>
+  </div>
+  <select id="runSelect" title="选择回测运行"></select>
+</header>
+
+<nav>
+  <button data-tab="overview" class="active">概览</button>
+  <button data-tab="trades">交易明细</button>
+  <button data-tab="plan">每日策略</button>
+  <button data-tab="attribution">归因</button>
+  <button data-tab="live">实盘 / 纸上</button>
+  <button data-tab="about">参数与假设</button>
+</nav>
+
+<main>
+  <section id="tab-overview" class="tab active">
+    <div id="overviewWarn" class="warn" style="display:none"></div>
+    <div class="kpis" id="kpis"></div>
+    <div class="panel"><h3>净值曲线（基期=100）vs 沪深300</h3><div id="equityChart" class="chart"></div></div>
+    <div class="grid2">
+      <div class="panel"><h3>回撤</h3><div id="ddChart" class="chart sm"></div></div>
+      <div class="panel"><h3>分月收益</h3><div id="monthChart" class="chart sm"></div></div>
+    </div>
+  </section>
+
+  <section id="tab-trades" class="tab">
+    <div class="panel">
+      <div class="filters">
+        <select id="fStrategy"><option value="">全部策略</option></select>
+        <select id="fIndustry"><option value="">全部行业</option></select>
+        <button id="btnRefresh">刷新</button>
+        <button id="btnCsv">导出 CSV</button>
+        <span class="note" id="tradeCount"></span>
+      </div>
+      <div id="tradesTable"></div>
+    </div>
+  </section>
+
+  <section id="tab-plan" class="tab">
+    <div class="filters">
+      <select id="planDate"></select>
+      <span class="note">信号日收盘后生成，供下一交易日执行</span>
+    </div>
+    <div id="planBody"></div>
+  </section>
+
+  <section id="tab-attribution" class="tab">
+    <div class="grid2">
+      <div class="panel"><h3>策略贡献（按标签累计）</h3><div id="stratChart" class="chart sm"></div></div>
+      <div class="panel"><h3>行业分布</h3><div id="indChart" class="chart sm"></div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h3>最赚的 5 笔</h3><div id="bestTable"></div></div>
+      <div class="panel"><h3>最亏的 5 笔</h3><div id="worstTable"></div></div>
+    </div>
+  </section>
+
+  <section id="tab-live" class="tab">
+    <div class="panel"><h3>最近一次日度计划</h3><div id="livePlan"></div></div>
+    <div class="panel"><h3>未平仓推荐</h3><div id="openRecs"></div></div>
+    <div class="panel"><h3>纸上跟踪结算（5 / 10 / 20 交易日）</h3><div id="recStats"></div></div>
+  </section>
+
+  <section id="tab-about" class="tab">
+    <div class="panel">
+      <h3>口径与假设</h3>
+      <ul class="note" style="line-height:1.9">
+        <li><b>数据</b>：新浪后复权日线（akshare），沪深主板 3000+ 只；baostock 因并发拉取被风控拉黑，已停用。</li>
+        <li><b>信号</b>：T 日收盘计算，T+1 开盘执行；买入区间为参考收盘 ±2%，开盘高于上沿即放弃。</li>
+        <li><b>成交</b>：限价单按开盘价成交；涨停一字板买不到、跌停一字板卖不掉；遵守 T+1。</li>
+        <li><b>成本</b>：佣金万 2.5、卖出印花税千 0.5、过户费、滑点 0.1%（可调）。</li>
+        <li><b>偏置</b>：baostock/新浪都不含退市股历史 → 存在幸存者偏差；ST 状态只有当前值。</li>
+        <li><b>样本</b>：三个月 64 个交易日、几十笔交易，统计上只能证伪，不能证明有效。</li>
+      </ul>
+    </div>
+    <div class="panel"><h3>本次运行参数</h3><pre id="runParams" class="note"></pre></div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const fmtPct = (v) => v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+const cls = (v) => v === null || v === undefined ? '' : (v > 0 ? 'pos' : (v < 0 ? 'neg' : ''));
+let state = { run: null, overview: null };
+
+document.querySelectorAll('nav button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    btn.classList.add('active');
+    $('#tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'live') { loadLive(); loadStats(); }
+    if (btn.dataset.tab === 'plan') loadPlanDates();
+  };
+});
+
+function chart(id) {
+  const el = document.getElementById(id);
+  if (!el) return null;
+  const c = echarts.init(el, null, { renderer: 'canvas' });
+  window.addEventListener('resize', () => c.resize());
+  return c;
+}
+const C = { grid: '#2a3040', text: '#8b93a7', up: '#e5484d', down: '#2f9e6b', accent: '#4c8dff' };
+const baseOption = {
+  backgroundColor: 'transparent',
+  grid: { left: 48, right: 20, top: 20, bottom: 30 },
+  tooltip: { trigger: 'axis' },
+  xAxis: { axisLine: { lineStyle: { color: C.grid } }, axisLabel: { color: C.text }, type: 'category' },
+  yAxis: { axisLine: { show: false }, splitLine: { lineStyle: { color: C.grid } }, axisLabel: { color: C.text } },
+};
+
+async function loadRuns() {
+  const runs = await (await fetch('api/runs')).json();
+  const sel = $('#runSelect');
+  sel.innerHTML = '';
+  if (!runs.length) { sel.innerHTML = '<option>无回测记录</option>'; return; }
+  runs.forEach(r => {
+    const o = document.createElement('option');
+    o.value = r.id;
+    o.textContent = `#${r.id} ${r.name} · ${fmtPct(r.total_return_pct)}` +
+      (r.exposure_cap ? ' · 闸门关' : ' · 闸门开');
+    sel.appendChild(o);
+  });
+  state.run = runs[0].id;
+  sel.onchange = () => { state.run = Number(sel.value); loadOverview(); };
+  await loadOverview();
+}
+
+async function loadOverview() {
+  const data = await (await fetch('api/overview' + (state.run ? '?run=' + state.run : ''))).json();
+  if (!data.ok) { $('#kpis').innerHTML = `<div class="panel">${data.reason || '暂无数据'}</div>`; return; }
+  state.overview = data;
+  const m = data.run.metrics || {};
+  const warn = $('#overviewWarn');
+  if ((m.trades || 0) < 30) {
+    warn.style.display = 'block';
+    warn.textContent = `样本警告：本次只有 ${m.trades || 0} 笔成交，统计上不足以判断策略优劣。`;
+  } else { warn.style.display = 'none'; }
+
+  const kpis = [
+    ['总收益', fmtPct(m.total_return_pct), cls(m.total_return_pct)],
+    ['年化（参考）', fmtPct(m.annualized_pct), cls(m.annualized_pct)],
+    ['最大回撤', fmtPct(m.max_drawdown_pct), 'neg'],
+    ['夏普', m.sharpe ?? '—', ''],
+    ['胜率', (m.win_rate_pct ?? '—') + '%', ''],
+    ['盈亏比', m.profit_factor ?? '—', ''],
+    ['成交笔数', m.trades ?? 0, ''],
+    ['平均仓位', (m.avg_exposure_pct ?? 0) + '%', ''],
+    ['基准收益', fmtPct(m.benchmark_return_pct), cls(m.benchmark_return_pct)],
+    ['超额', fmtPct(m.excess_return_pct), cls(m.excess_return_pct)],
+  ];
+  $('#kpis').innerHTML = kpis.map(([l, v, c]) =>
+    `<div class="kpi"><div class="label">${l}</div><div class="value ${c}">${v}</div></div>`).join('');
+
+  const eq = data.equity || [];
+  const dates = eq.map(r => r.date);
+  const ec = chart('equityChart');
+  ec.setOption({
+    ...baseOption,
+    legend: { data: ['策略', '沪深300'], textStyle: { color: C.text }, top: 0 },
+    xAxis: { ...baseOption.xAxis, data: dates },
+    yAxis: { ...baseOption.yAxis, scale: true },
+    series: [
+      { name: '策略', type: 'line', data: eq.map(r => r.strategy), showSymbol: false,
+        lineStyle: { width: 2, color: C.accent }, itemStyle: { color: C.accent } },
+      { name: '沪深300', type: 'line', data: eq.map(r => r.benchmark), showSymbol: false,
+        lineStyle: { width: 1.5, color: C.text, type: 'dashed' }, itemStyle: { color: C.text } },
+    ],
+  }, true);
+
+  const dd = chart('ddChart');
+  dd.setOption({
+    ...baseOption,
+    xAxis: { ...baseOption.xAxis, data: dates },
+    yAxis: { ...baseOption.yAxis, axisLabel: { color: C.text, formatter: v => (v * 100).toFixed(0) + '%' } },
+    series: [{ type: 'line', data: eq.map(r => r.drawdown), showSymbol: false, areaStyle: { color: 'rgba(47,158,107,.25)' }, lineStyle: { color: C.down } }],
+  }, true);
+
+  const monthly = data.monthly || [];
+  const mc = chart('monthChart');
+  mc.setOption({
+    ...baseOption,
+    xAxis: { ...baseOption.xAxis, data: monthly.map(m => m.month) },
+    yAxis: { ...baseOption.yAxis, axisLabel: { color: C.text, formatter: v => v + '%' } },
+    series: [{
+      type: 'bar', data: monthly.map(m => ({ value: m.ret_pct, itemStyle: { color: m.ret_pct >= 0 ? C.up : C.down } })),
+      label: { show: true, position: 'top', color: C.text, formatter: p => p.value.toFixed(1) + '%' },
+    }],
+  }, true);
+
+  $('#runParams').textContent = JSON.stringify(data.run.params, null, 2);
+  await loadTrades();
+  await loadAttribution();
+}
+
+async function loadTrades() {
+  const q = new URLSearchParams();
+  if (state.run) q.set('run', state.run);
+  if ($('#fStrategy').value) q.set('strategy', $('#fStrategy').value);
+  if ($('#fIndustry').value) q.set('industry', $('#fIndustry').value);
+  const rows = await (await fetch('api/trades?' + q)).json();
+  $('#tradeCount').textContent = `共 ${rows.length} 笔`;
+  if (!rows.length) { $('#tradesTable').innerHTML = '<div class="note">无成交</div>'; return; }
+  const head = ['代码','名称','行业','策略','买入日','买入价','卖出日','卖出价','收益%','R','原因','持有'];
+  const body = rows.map(t => `<tr>
+    <td>${t.symbol}</td><td>${t.name || ''}</td><td>${t.industry || ''}</td>
+    <td>${(t.strategies || '').split(',').filter(Boolean).map(s => `<span class="tag">${s}</span>`).join('')}</td>
+    <td>${t.entry_date}</td><td>${t.entry_price}</td><td>${t.exit_date}</td><td>${t.exit_price}</td>
+    <td class="${cls(t.ret_pct)}">${fmtPct(t.ret_pct)}</td>
+    <td class="${cls(t.r_multiple)}">${t.r_multiple}</td>
+    <td>${t.exit_reason}</td><td>${t.hold_days}</td></tr>`).join('');
+  $('#tradesTable').innerHTML = `<table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`;
+
+  const strategies = [...new Set(rows.flatMap(t => (t.strategies || '').split(',').filter(Boolean)))].sort();
+  const industries = [...new Set(rows.map(t => t.industry).filter(Boolean))].sort();
+  fillSelect('#fStrategy', strategies, '全部策略');
+  fillSelect('#fIndustry', industries, '全部行业');
+  window._tradeRows = rows;
+}
+
+function fillSelect(sel, values, placeholder) {
+  const el = $(sel), cur = el.value;
+  el.innerHTML = `<option value="">${placeholder}</option>` +
+    values.map(v => `<option value="${v}">${v}</option>`).join('');
+  if (values.includes(cur)) el.value = cur;
+}
+
+async function loadAttribution() {
+  if (!state.overview) return;
+  const d = state.overview;
+  const sc = chart('stratChart');
+  const strat = (d.by_strategy || []).slice(0, 8);
+  sc.setOption({
+    ...baseOption,
+    grid: { left: 90, right: 30, top: 10, bottom: 24 },
+    xAxis: { type: 'value', axisLabel: { color: C.text }, splitLine: { lineStyle: { color: C.grid } } },
+    yAxis: { type: 'category', data: strat.map(s => s.name), axisLabel: { color: C.text }, axisLine: { lineStyle: { color: C.grid } } },
+    series: [{ type: 'bar', data: strat.map(s => ({ value: s.pnl, itemStyle: { color: s.pnl >= 0 ? C.up : C.down } })),
+      label: { show: true, position: 'right', color: C.text } }],
+  }, true);
+
+  const ic = chart('indChart');
+  const ind = (d.by_industry || []).slice(0, 10);
+  ic.setOption({
+    ...baseOption,
+    tooltip: { trigger: 'item' },
+    series: [{ type: 'pie', radius: ['40%', '70%'],
+      data: ind.map(i => ({ name: i.name, value: Math.abs(i.pnl) })),
+      label: { color: C.text, formatter: '{b}' } }],
+  }, true);
+
+  const small = (rows) => rows.length ? `<table><thead><tr><th>代码</th><th>策略</th><th>收益</th><th>盈亏</th></tr></thead><tbody>${
+    rows.map(t => `<tr><td>${t.symbol}</td><td>${t.strategies || ''}</td>
+      <td class="${cls(t.ret_pct)}">${fmtPct(t.ret_pct)}</td>
+      <td class="${cls(t.pnl)}">${t.pnl?.toFixed(0)}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="note">无数据</div>';
+  $('#bestTable').innerHTML = small(d.best || []);
+  $('#worstTable').innerHTML = small(d.worst || []);
+}
+
+async function loadPlanDates() {
+  const q = state.run ? '?run=' + state.run : '';
+  const dates = await (await fetch('api/plan_dates' + q)).json();
+  const sel = $('#planDate');
+  sel.innerHTML = dates.map(d => `<option value="${d}">${d}</option>`).join('');
+  if (dates.length) { sel.value = dates[dates.length - 1]; sel.onchange = () => loadPlan(sel.value); await loadPlan(sel.value); }
+  else $('#planBody').innerHTML = '<div class="note">没有计划记录</div>';
+}
+
+async function loadPlan(asOf) {
+  const q = new URLSearchParams({ as_of: asOf });
+  if (state.run) q.set('run', state.run);
+  const p = await (await fetch('api/plan?' + q)).json();
+  const m = p.market || {};
+  const orders = p.orders || [];
+  const rows = orders.map(o => `<tr><td>${o.symbol}</td><td>${o.name}</td><td>${o.industry}</td>
+    <td>${o.score}</td><td>${(o.weight * 100).toFixed(1)}%</td>
+    <td>${o.entry_low}–${o.entry_high}</td><td>${o.stop}</td><td>${o.target1}</td>
+    <td>${o.horizon_days}d</td><td>${(o.strategies || []).join(',')}</td></tr>`).join('');
+  $('#planBody').innerHTML = `
+    <div class="plan-card">
+      <h2>${p.trade_date || asOf} 的执行计划</h2>
+      <div class="note">信号日 ${p.as_of} · 股票池 ${p.universe} 只 · 市场判定 <b>${m.regime}</b>
+        · 仓位上限 ${m.max_exposure_pct}% · ${m.note || ''}</div>
+      ${orders.length ? `<table style="margin-top:10px"><thead><tr>
+        <th>代码</th><th>名称</th><th>行业</th><th>评分</th><th>权重</th><th>买入区间</th>
+        <th>止损</th><th>目标1</th><th>持有</th><th>策略</th></tr></thead><tbody>${rows}</tbody></table>`
+      : '<div class="note" style="margin-top:10px">当日无买入标的（空仓或闸门压制）。</div>'}
+    </div>`;
+}
+
+async function loadLive() {
+  const d = await (await fetch('api/live')).json();
+  const p = d.plan;
+  $('#livePlan').innerHTML = p ? `
+    <div class="note">信号日 ${p.as_of} · 执行日 ${p.trade_date} · ${(p.market || {}).regime} ·
+      仓位上限 ${(p.market || {}).max_exposure_pct}%</div>
+    ${(p.orders || []).length ? `<table style="margin-top:8px"><thead><tr>
+      <th>代码</th><th>名称</th><th>权重</th><th>买入区间</th><th>止损</th><th>目标</th></tr></thead><tbody>
+      ${p.orders.map(o => `<tr><td>${o.symbol}</td><td>${o.name}</td>
+        <td>${(o.weight * 100).toFixed(1)}%</td><td>${o.entry_low}–${o.entry_high}</td>
+        <td>${o.stop}</td><td>${o.target1}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="note">当日无买入标的</div>'}` : '<div class="note">还没有日度计划（先运行 daily.py）</div>';
+
+  const open = d.open || [];
+  $('#openRecs').innerHTML = open.length ? `<table><thead><tr>
+    <th>信号日</th><th>代码</th><th>名称</th><th>评分</th><th>参考价</th><th>止损</th><th>权重</th></tr></thead><tbody>
+    ${open.map(r => `<tr><td>${r.as_of}</td><td>${r.symbol}</td><td>${r.name || ''}</td>
+      <td>${r.score ?? ''}</td><td>${r.ref_close}</td><td>${r.stop}</td>
+      <td>${r.weight ? (r.weight * 100).toFixed(1) + '%' : ''}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="note">暂无未平仓推荐</div>';
+}
+
+async function loadStats() {
+  const s = await (await fetch('api/stats')).json();
+  const rows = Object.entries(s.by_offset || {}).map(([k, v]) =>
+    `<tr><td>${k} 个交易日</td><td>${v.n}</td><td class="${cls(v.avg)}">${fmtPct(v.avg)}</td>
+     <td>${v.win_rate}%</td><td>${v.best}</td><td>${v.worst}</td></tr>`).join('');
+  const st = Object.entries(s.by_strategy_10d || {}).map(([k, v]) =>
+    `<tr><td>${k}</td><td>${v.n}</td><td class="${cls(v.avg)}">${fmtPct(v.avg)}</td>
+     <td>${v.win_rate}%</td></tr>`).join('');
+  $('#recStats').innerHTML = rows ? `
+    <table><thead><tr><th>持有期</th><th>样本</th><th>平均收益</th><th>胜率</th><th>最好</th><th>最差</th></tr></thead>
+    <tbody>${rows}</tbody></table>
+    ${st ? `<h3 style="margin-top:14px">按策略（10 日）</h3>
+      <table><thead><tr><th>策略</th><th>样本</th><th>平均收益</th><th>胜率</th></tr></thead><tbody>${st}</tbody></table>` : ''}
+    <div class="note" style="margin-top:8px">共 ${s.total_recs} 条推荐记录</div>`
+    : '<div class="note">还没有结算记录（需要先运行 daily.py 若干天）</div>';
+}
+
+$('#btnRefresh').onclick = loadTrades;
+$('#btnCsv').onclick = () => {
+  const rows = window._tradeRows || [];
+  const head = Object.keys(rows[0] || {});
+  const csv = [head.join(',')].concat(rows.map(r =>
+    head.map(k => JSON.stringify(r[k] ?? '')).join(','))).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }));
+  a.download = 'trades.csv'; a.click();
+};
+
+loadRuns().catch(e => { $('#kpis').innerHTML = `<div class="panel">加载失败：${e}</div>`; });
+</script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A 股持股推荐 · 在线工具箱</title>
+<link rel="stylesheet" href="/assets/base.css">
+<style>
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}
+  .kpi{background:var(--card,#161a22);border:1px solid var(--line,#2a3040);border-radius:10px;padding:10px 12px}
+  .kpi .label{color:var(--muted,#8b93a7);font-size:12px}
+  .kpi .value{font-size:20px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+  .pos{color:#e5484d}.neg{color:#2f9e6b}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+  .btn{display:inline-block;padding:9px 16px;border-radius:8px;background:var(--primary,#4c8dff);
+    color:#fff;text-decoration:none;font-weight:600}
+  .btn.ghost{background:transparent;border:1px solid var(--line,#2a3040);color:inherit}
+  .meta{color:var(--muted,#8b93a7);font-size:13px;line-height:1.8}
+  .status{font-size:13px;margin:10px 0 0;min-height:1.4em}
+  .bad{color:#f0a35e}
+</style>
+</head>
+<body>
+<header class="site-head"><div class="inner">
+  <a class="brand" href="/">← 在线工具箱</a>
+  <p class="tagline">📈 A 股持股推荐</p>
+</div></header>
+
+<main class="wrap">
+  <section class="card">
+    <h2>沪深主板 · 选股与回测看板</h2>
+    <p class="meta" id="summary">正在读取看板数据…</p>
+    <div class="kpis" id="kpis"></div>
+    <div class="meta" id="planLine"></div>
+    <div class="row">
+      <a class="btn" href="app/" id="openBtn">打开完整看板 →</a>
+      <a class="btn ghost" href="app/#plan" id="planBtn">看今日策略</a>
+    </div>
+    <p class="status" id="status"></p>
+  </section>
+
+  <section class="card">
+    <h2>说明</h2>
+    <ul class="meta">
+      <li>信号在交易日收盘后计算，次日开盘按区间执行；遵守 T+1、涨跌停与一字板限制。</li>
+      <li>数据为新浪后复权日线（沪深主板 3000+ 只），回测含佣金、印花税与滑点。</li>
+      <li>本地 SQLite 存储，无外部依赖；看板服务由本机 127.0.0.1:8787 提供，经本页同源代理访问。</li>
+      <li>仅供研究，不构成投资建议。样本（3 个月 / 几十笔）只能证伪，不能证明有效。</li>
+    </ul>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const fmtPct = (v) => (v === null || v === undefined) ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+const cls = (v) => (v === null || v === undefined) ? '' : (v > 0 ? 'pos' : (v < 0 ? 'neg' : ''));
+
+async function getJson(path) {
+  const res = await fetch(path, { headers: { accept: 'application/json' } });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+(async () => {
+  try {
+    const runs = await getJson('app/api/runs');
+    const latest = runs.find(r => r.status === 'done') || runs[0];
+    if (!latest) { $('#summary').textContent = '还没有回测记录。'; return; }
+
+    $('#summary').textContent =
+      `回测区间 ${latest.start} ~ ${latest.end} · 初始资金 ${(latest.initial_cash / 10000).toFixed(0)} 万 · ` +
+      `${latest.exposure_cap ? '闸门关（固定仓位 ' + (latest.exposure_cap * 100) + '%）' : '闸门开'} · 运行于 ${latest.created_at}`;
+
+    const kpis = [
+      ['总收益', fmtPct(latest.total_return_pct), cls(latest.total_return_pct)],
+      ['最大回撤', fmtPct(latest.max_drawdown_pct), 'neg'],
+      ['胜率', (latest.win_rate_pct ?? '—') + '%', ''],
+      ['成交笔数', latest.trades ?? 0, ''],
+      ['夏普', latest.sharpe ?? '—', ''],
+    ];
+    $('#kpis').innerHTML = kpis.map(([l, v, c]) =>
+      `<div class="kpi"><div class="label">${l}</div><div class="value ${c}">${v}</div></div>`).join('');
+
+    try {
+      const live = await getJson('app/api/live');
+      const p = live.plan;
+      if (p) {
+        const m = p.market || {};
+        $('#planLine').textContent =
+          `最新策略：信号日 ${p.as_of} → 执行日 ${p.trade_date} · 市场判定 ${m.regime} · ` +
+          `仓位上限 ${m.max_exposure_pct}% · 买入 ${(p.orders || []).length} 只`;
+      } else {
+        $('#planLine').textContent = '还没有日度策略（先运行 daily.py）。';
+      }
+    } catch { /* live 接口失败不影响主页 */ }
+  } catch (e) {
+    $('#summary').textContent = '看板服务未启动。';
+    $('#status').innerHTML = '<span class="bad">代理返回 ' + e.message +
+      '：请先在 Sequoia-X 目录启动 uvicorn（127.0.0.1:8787）</span>';
+    $('#openBtn').style.opacity = .5;
+    $('#planBtn').style.opacity = .5;
+  }
+})();
+</script>
+</body>
+</html>

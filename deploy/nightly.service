@@ -1,0 +1,11 @@
+[Unit]
+Description=Sequoia-X nightly plan + rolling backtest
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Financial-assistant/Sequoia-X
+ExecStart=/root/Financial-assistant/Sequoia-X/scripts/nightly.sh
+# 与 DSH 一样，把状态目录留在工作区（/root 只读时必需）
+Environment=TRADINGAGENTS_HOME=/root/Financial-assistant/.tmp/home/.tauric/tradingagents
+Nice=10
