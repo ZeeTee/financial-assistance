@@ -96,10 +96,12 @@ def generate_plan(
         if blocked:
             scored = scored[~scored.index.isin(blocked)]
 
+    # 剩余仓位槽位：已有持仓 + 新开仓不得超过 max_positions（否则会超配）
+    slots = max(0, int(settings.max_positions) - len(positions or []))
     picks = scoring.select(
         scored,
         min_score=float(getattr(settings, "entry_min_score", 1.0) or 1.0),
-        top=settings.max_positions,
+        top=slots,
         max_per_industry=2,
     )
 
@@ -129,6 +131,8 @@ def generate_plan(
         cost_pct=cost_pct,
     )
     cap = max_new if max_new is not None else int(getattr(settings, "max_new_per_day", 0) or 0)
+    if slots and len(orders) > slots:
+        orders = orders[:slots]
     if cap and len(orders) > cap:
         orders = orders[:cap]
 

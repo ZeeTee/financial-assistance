@@ -1,0 +1,43 @@
+{
+  "run_id": 25,
+  "name": "v1_3y",
+  "start": "2023-12-01",
+  "end": "2026-12-08",
+  "initial_cash": 100000.0,
+  "status": "done",
+  "created_at": "2026-12-09T23:38:52",
+  "params": {
+    "risk_per_trade": 0.005,
+    "max_single_weight": 0.15,
+    "max_positions": 8,
+    "commission": 0.00025,
+    "slippage": 0.001,
+    "stamp_tax": 0.0005,
+    "exposure_cap": null,
+    "min_weight": 0.05,
+    "legacy": false,
+    "disabled_strategies": "industry_momentum,breakout_60",
+    "max_new_per_day": 0,
+    "reentry_cooldown_days": 0,
+    "partial_exit_fraction": 0.0,
+    "trailing_atr_mult": 0.0,
+    "partial_breakeven": true,
+    "entry_min_score": 1.0,
+    "min_profit_cost_ratio": 0.0,
+    "slippage_used": 0.001,
+    "commission_used": 0.00025
+  },
+  "data": {
+    "db": "data/sequoia_v2.db",
+    "first_date": "2023-12-01",
+    "last_date": "2026-12-08",
+    "trading_days": 731,
+    "plans_recorded": 731
+  },
+  "exported_at": "2026-12-09T23:41:23",
+  "notes": [
+    "后复权口径；股票池为当前沪深主板（存在幸存者偏差）",
+    "成交价按 T+1 开盘/止损/目标/到期模型；含佣金、印花税、滑点、最低佣金 5 元",
+    "回测为样本内，不能代表未来收益"
+  ]
+}

@@ -72,8 +72,12 @@ def summarize(
     # 基准
     if "csi300" in eq and eq["csi300"].notna().any():
         bench = eq["csi300"].astype(float)
+        # 指数历史可能晚于回测起点（前几行为 NaN）→ 从首个有效值开始算基准
+        first_valid = bench.first_valid_index()
+        bench = bench.loc[first_valid:]
         b0, b1 = bench.iloc[0], bench.iloc[-1]
         bret = bench.pct_change().fillna(0.0)
+        out["benchmark_from"] = str(eq.loc[first_valid, "date"]) if first_valid is not None else None
         out["benchmark_return_pct"] = round(_pct(b1, b0), 2)
         out["excess_return_pct"] = round(out["total_return_pct"] - out["benchmark_return_pct"], 2)
         var = float(bret.var(ddof=0))

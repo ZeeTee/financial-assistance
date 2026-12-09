@@ -153,7 +153,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"区间          {summary['start']} ~ {summary['end']}  ({summary['days']} 天)")
     print(f"初始 / 期末   {summary['initial_cash']:,.0f} → {summary['final_equity']:,.0f}")
     print(f"总收益        {_fmt_pct(summary['total_return_pct'])}")
-    print(f"年化          {_fmt_pct(summary.get('annualized_pct'))}（样本不足，仅供参考）")
+    days = summary.get("days", 0)
+    note = "（样本不足，仅供参考）" if days < 200 else ""
+    print(f"年化          {_fmt_pct(summary.get('annualized_pct'))}{note}")
     print(f"最大回撤      {_fmt_pct(summary['max_drawdown_pct'])}  持续 {summary.get('max_drawdown_days')} 天")
     print(f"夏普          {summary.get('sharpe')}")
     print(f"成交笔数      {summary.get('trades')}   胜率 {summary.get('win_rate_pct')}%  "
