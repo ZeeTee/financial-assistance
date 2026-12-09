@@ -23,8 +23,9 @@ class Settings(BaseSettings):
     # 回测/实盘初始资金
     initial_cash: float = 100_000.0
     # ── 策略迭代参数 ──
-    # 禁用的策略（逗号分隔）。默认全部启用——2026 回测显示关掉短线策略并未改善收益
-    disabled_strategies: str = ""
+    # 禁用的策略（逗号分隔）。
+    # 2026 回测：新增的行业动量/60日突破未经证明有效（8 信号全开 -4.26%，基线 -0.70%），默认关闭
+    disabled_strategies: str = "industry_momentum,breakout_60"
     # 每交易日最多新开仓数量（0=不限）
     max_new_per_day: int = 0
     # 同一标的清仓后的再买入冷却（交易日）

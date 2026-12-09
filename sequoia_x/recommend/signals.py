@@ -93,6 +93,12 @@ class SignalEngine:
             index=meta.index,
             dtype="float64",
         )
+        # 行业分桶：取证监会二级代码前 3 位（如 C36），缺失归入"其他"
+        ind_raw = meta["industry"] if "industry" in meta.columns else pd.Series("", index=meta.index)
+        self.industry = pd.Series(
+            [(str(x)[:3] if isinstance(x, str) and x.strip() else "其他") for x in ind_raw],
+            index=meta.index, dtype="object",
+        )
         self._loaded = True
         return self
 
@@ -159,6 +165,16 @@ class SignalEngine:
         ret120 = (last["close"] / close.iloc[-121] - 1) if n >= 121 else pd.Series(np.nan, index=cols)
         rps = ret120.rank(pct=True) * 100
 
+        # ── 行业动量：等权行业 20 日收益的横截面分位 ──
+        ret20 = (last["close"] / close.shift(20).iloc[-1] - 1) if n >= 21 else pd.Series(np.nan, index=cols)
+        sym_ind = self.industry.reindex(cols).fillna("其他")
+        ind_mean = ret20.groupby(sym_ind).mean()
+        ind_rank = ind_mean.rank(pct=True) * 100
+        ind_rank_sym = sym_ind.map(ind_rank)
+        ind_ret_sym = sym_ind.map(ind_mean)
+        # 行业内相对强度（同一行业内 ret20 的分位）
+        within_rank = ret20.groupby(sym_ind).rank(pct=True) * 100
+
         limit = self.limit.reindex(cols).fillna(boards.DEFAULT_LIMIT)
         prev2_close = close.iloc[-3] if n >= 3 else pd.Series(np.nan, index=cols)
         prev1_close = prev_close
@@ -199,6 +215,21 @@ class SignalEngine:
             & (last["volume"] > vol_ma20 * 2.0)
         )
         hit_rps = (rps >= 90) & (last["close"] >= roll_high120 * 0.9)
+        # 行业动量：强行业（前 20%）+ 行业内前 30% + 站上 MA20 + 有流动性
+        hit_industry = (
+            (ind_rank_sym >= 80)
+            & (within_rank >= 70)
+            & (last["close"] > ma20)
+            & (last["turnover"] >= 5e7)
+        )
+        # 60 日突破：越过前 60 日最高 + 放量 + 站上 MA60（比 20 日突破更慢、换手更低）
+        high60_prev = high.shift(1).rolling(60).max().iloc[-1]
+        hit_breakout60 = (
+            (last["close"] > high60_prev)
+            & (last["volume"] > vol_ma20 * 1.5)
+            & (last["close"] > ma60)
+            & (last["turnover"] >= 1e8)
+        )
 
         frame = pd.DataFrame(
             {
@@ -231,6 +262,11 @@ class SignalEngine:
                 "hit_limit_up_shakeout": hit_shakeout,
                 "hit_uptrend_limit_down": hit_uptrend_ld,
                 "hit_rps": hit_rps,
+                "hit_industry_momentum": hit_industry,
+                "hit_breakout_60": hit_breakout60,
+                "ind_rank": ind_rank_sym,
+                "ind_ret20": ind_ret_sym,
+                "within_rank": within_rank,
             }
         )
         # 只保留当天有成交的票（停牌 → close 缺失或 volume=0）

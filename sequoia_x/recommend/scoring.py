@@ -16,6 +16,9 @@ STRATEGY_WEIGHTS: dict[str, float] = {
     "high_tight_flag": 0.9,
     "limit_up_shakeout": 0.8,
     "uptrend_limit_down": 0.7,
+    # 新信号（2026-12 加入）
+    "industry_momentum": 1.1,
+    "breakout_60": 1.0,
 }
 
 DEFAULT_MIN_SCORE = 1.0
