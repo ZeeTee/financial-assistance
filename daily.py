@@ -116,22 +116,83 @@ def main() -> int:
     n_feat = feat_engine.save(as_of)
     log(f"特征表已更新：{n_feat} 只股票")
 
-    plan = planner.generate_plan(store, engine, as_of, settings)
-    plan["data_ready"] = ok
-    plan["data_detail"] = detail
+    # ── 规则策略 ──
+    rule_plan = planner.generate_plan(store, engine, as_of, settings)
+    rule_plan["data_ready"] = ok
+    rule_plan["data_detail"] = detail
     if not ok:
-        plan["market"]["note"] += "（⚠️ 数据滞后，降级策略）"
+        rule_plan["market"]["note"] += "（⚠️ 数据滞后，降级策略）"
 
     plan_dir = Path("data/plans")
     plan_dir.mkdir(parents=True, exist_ok=True)
     plan_path = plan_dir / f"{trade_date or as_of}.json"
     if not args.dry_run:
-        plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        report.write_report(plan)
-        n_rec = store.save_recommendations(plan)
-        log(f"已写入 {plan_path}，台账新增 {n_rec} 条")
+        plan_path.write_text(json.dumps(rule_plan, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        report.write_report(rule_plan)
+        n_rec = store.save_recommendations(rule_plan)
+        log(f"规则策略已写入 {plan_path}，台账新增 {n_rec} 条")
 
-    md = report.render_markdown(plan)
+    # ── LLM 增强策略 ──
+    llm_plan_obj = None
+    try:
+        import os as _os
+        # 从 DSH credentials 注入 API key
+        creds_path = Path.home() / ".dsh" / ".credentials.yaml"
+        if creds_path.exists():
+            for line in creds_path.read_text().splitlines():
+                if "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY" in line:
+                    _os.environ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY"] = line.split(":", 1)[1].strip()
+
+        from sequoia_x.recommend.llm_strategy import LLMStrategyEngine
+
+        # 准备候选池（Top 15 by score）
+        feat_df = feat_engine.compute(as_of)
+        top_candidates = feat_df.nlargest(15, "score").to_dict("records")
+
+        # 因子统计（简化版，后续可从 paper_tracking 表计算）
+        factor_stats = {}
+
+        llm_engine = LLMStrategyEngine()
+        market_state = rule_plan.get("market", {})
+        positions = rule_plan.get("positions", [])
+
+        log("调用 LLM 生成增强策略...")
+        llm_plan_obj = llm_engine.generate_plan(
+            top_candidates, market_state, positions, factor_stats, settings
+        )
+
+        # 保存 LLM 计划到 DB
+        if not args.dry_run:
+            with store._conn() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO llm_plan "
+                    "(as_of, trade_date, market_comment, orders_json, validated_orders_json, "
+                    "risk_warning, model_used, tokens_used, raw_response, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        as_of, trade_date, llm_plan_obj.market_comment,
+                        json.dumps([{"symbol": o.symbol, "action": o.action, "weight_pct": o.weight_pct,
+                                     "thesis": o.thesis, "risks": o.risks, "invalidation": o.invalidation}
+                                    for o in llm_plan_obj.orders], ensure_ascii=False),
+                        json.dumps([o.__dict__ for o in llm_plan_obj.orders], ensure_ascii=False, default=str),
+                        llm_plan_obj.risk_warning, llm_plan_obj.model_used,
+                        llm_plan_obj.tokens_used, llm_plan_obj.raw_response,
+                        llm_plan_obj.created_at,
+                    ),
+                )
+                conn.commit()
+            log(f"LLM 策略已保存：{len(llm_plan_obj.orders)} 笔订单，"
+                f"模型 {llm_plan_obj.model_used}，{llm_plan_obj.tokens_used} tokens")
+
+            # 纸上跟踪：记录规则 vs LLM 的决策差异
+            _record_paper_tracking(store, as_of, rule_plan, llm_plan_obj)
+
+    except Exception as exc:  # noqa: BLE001
+        log(f"LLM 策略生成失败（不影响规则策略）：{exc}")
+
+    # ── 输出与推送（使用规则策略作为主输出）──
+    active_plan = rule_plan  # 默认用规则策略；未来可切换为 LLM
+    md = report.render_markdown(active_plan)
     print("\n" + md + "\n", flush=True)
 
     if not args.dry_run:
@@ -140,7 +201,7 @@ def main() -> int:
     if not args.no_push and not args.dry_run:
         try:
             from sequoia_x.notify.feishu import FeishuNotifier
-            symbols = [o["symbol"] for o in plan["orders"]]
+            symbols = [o["symbol"] for o in active_plan["orders"]]
             if symbols:
                 FeishuNotifier(settings).send(
                     symbols=symbols, strategy_name="Sequoia-X 今日策略", webhook_key="recommend"
@@ -153,6 +214,30 @@ def main() -> int:
 
     log("完成")
     return 0
+
+
+def _record_paper_tracking(store, as_of: str, rule_plan: dict, llm_plan) -> None:
+    """记录规则和 LLM 的决策差异，供后续对比。"""
+    import sqlite3
+    rows = []
+    # 规则策略的订单
+    for o in rule_plan.get("orders", []):
+        rows.append((as_of, "rule", o["symbol"], "buy", o.get("weight", 0),
+                      o.get("ref_close", 0), None, None, None, 0, 0, 0))
+    # LLM 策略的订单
+    for o in llm_plan.orders:
+        rows.append((as_of, "llm", o.symbol, o.action, o.weight_pct,
+                      o.entry_low, None, None, None, 0, 0, 0))
+    if rows:
+        with store._conn() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO paper_tracking "
+                "(date, source, symbol, action, weight, entry_price, exit_price, "
+                "ret_pct, pnl, hit_stop, hit_target, hold_days) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            conn.commit()
 
 
 if __name__ == "__main__":

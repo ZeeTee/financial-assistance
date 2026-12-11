@@ -71,6 +71,7 @@
   <button data-tab="plan">每日策略</button>
   <button data-tab="attribution">归因</button>
   <button data-tab="live">实盘 / 纸上</button>
+  <button data-tab="llm">🤖 LLM 策略</button>
   <button data-tab="about">参数与假设</button>
 </nav>
 
@@ -123,6 +124,21 @@
     <div class="panel"><h3>纸上跟踪结算（5 / 10 / 20 交易日）</h3><div id="recStats"></div></div>
   </section>
 
+  <section id="tab-llm" class="tab">
+    <div class="panel">
+      <h3>规则 vs LLM 对比统计</h3>
+      <div id="paperStats"></div>
+    </div>
+    <div class="filters">
+      <select id="llmPlanDate"><option value="">选择日期查看 LLM 策略</option></select>
+    </div>
+    <div id="llmPlanDetail"></div>
+    <div class="panel" style="margin-top:14px">
+      <h3>最近复盘</h3>
+      <div id="llmReviews"></div>
+    </div>
+  </section>
+
   <section id="tab-about" class="tab">
     <div class="panel">
       <h3>口径与假设</h3>
@@ -152,6 +168,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     btn.classList.add('active');
     $('#tab-' + btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'live') { loadLive(); loadStats(); }
+    if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
   };
 });
@@ -401,6 +418,87 @@ $('#btnCsv').onclick = () => {
   a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }));
   a.download = 'trades.csv'; a.click();
 };
+
+// ── LLM Tab ──
+
+async function loadLLM() {
+  // Paper tracking stats
+  try {
+    const ps = await (await fetch('api/paper-tracking/stats')).json();
+    const rule = ps.rule || {};
+    const llm = ps.llm || {};
+    $('#paperStats').innerHTML = `
+      <table><thead><tr><th>指标</th><th>规则策略</th><th>LLM 增强</th></tr></thead><tbody>
+      <tr><td>交易笔数</td><td>${rule.trades || 0}</td><td>${llm.trades || 0}</td></tr>
+      <tr><td>平均收益</td><td class="${cls(rule.avg_ret)}">${fmtPct(rule.avg_ret)}</td>
+        <td class="${cls(llm.avg_ret)}">${fmtPct(llm.avg_ret)}</td></tr>
+      <tr><td>胜率</td><td>${rule.win_rate || 0}%</td><td>${llm.win_rate || 0}%</td></tr>
+      <tr><td>止损次数</td><td>${rule.stops || 0}</td><td>${llm.stops || 0}</td></tr>
+      <tr><td>目标达成</td><td>${rule.targets || 0}</td><td>${llm.targets || 0}</td></tr>
+      </tbody></table>
+      <div class="note" style="margin-top:8px">数据来自纸上跟踪，需积累 ≥30 天才有统计意义</div>`;
+  } catch { $('#paperStats').innerHTML = '<div class="note">暂无对比数据</div>'; }
+
+  // LLM plan dates
+  try {
+    const plans = await (await fetch('api/llm/plans?limit=30')).json();
+    const sel = $('#llmPlanDate');
+    sel.innerHTML = '<option value="">选择日期查看 LLM 策略</option>' +
+      plans.map(p => `<option value="${p.as_of}">${p.as_of} (${p.model_used}, ${p.tokens_used}tok)</option>`).join('');
+    sel.onchange = () => { if (sel.value) loadLLMPlan(sel.value); };
+    if (plans.length) { sel.value = plans[0].as_of; loadLLMPlan(plans[0].as_of); }
+  } catch { $('#llmPlanDetail').innerHTML = '<div class="note">暂无 LLM 策略记录</div>'; }
+
+  // Recent reviews
+  try {
+    const reviews = await (await fetch('api/llm/reviews?limit=5')).json();
+    if (reviews.length) {
+      $('#llmReviews').innerHTML = reviews.map(r => `
+        <div class="plan-card">
+          <h2>${r.date} 复盘 (${r.model_used})</h2>
+          <p class="meta">${r.review_text || '无内容'}</p>
+        </div>`).join('');
+    } else {
+      $('#llmReviews').innerHTML = '<div class="note">暂无复盘记录（运行 evening_review.py 生成）</div>';
+    }
+  } catch { $('#llmReviews').innerHTML = '<div class="note">加载失败</div>'; }
+}
+
+async function loadLLMPlan(asOf) {
+  try {
+    const p = await (await fetch(`api/llm/plan?as_of=${asOf}`)).json();
+    const orders = p.validated_orders_json || p.orders_json || [];
+    const orderRows = orders.map(o => `
+      <tr>
+        <td>${o.symbol}</td><td>${o.name || ''}</td>
+        <td>${o.action || 'buy'}</td>
+        <td>${((o.weight_pct||0)*100).toFixed(1)}%</td>
+        <td>${o.entry_low || '—'}–${o.entry_high || '—'}</td>
+        <td>${o.stop || '—'}</td><td>${o.target1 || '—'}</td>
+        <td>${o.overridden ? '⚠️ 已覆盖' : '✅'}</td>
+      </tr>`).join('');
+    const thesisList = orders.map(o => `
+      <div class="plan-card" style="padding:10px 14px">
+        <b>${o.symbol} ${o.name || ''}</b>
+        <p class="meta" style="margin:4px 0">${o.thesis || ''}</p>
+        ${(o.risks||[]).length ? '<p class="note">风险：' + o.risks.join('；') + '</p>' : ''}
+        ${o.invalidation ? `<p class="note">失效：${o.invalidation}</p>` : ''}
+      </div>`).join('');
+    $('#llmPlanDetail').innerHTML = `
+      <div class="panel">
+        <h3>${asOf} LLM 策略 (${p.model_used}, ${p.tokens_used} tokens)</h3>
+        <p class="meta">${p.market_comment || ''}</p>
+        ${p.risk_warning ? `<div class="warn">${p.risk_warning}</div>` : ''}
+        <table style="margin-top:10px"><thead><tr>
+          <th>代码</th><th>名称</th><th>动作</th><th>权重</th><th>买入区间</th>
+          <th>止损</th><th>目标</th><th>校验</th>
+        </tr></thead><tbody>${orderRows || '<tr><td colspan="8" class="note">无订单</td></tr>'}</tbody></table>
+      </div>
+      ${thesisList ? `<div class="panel"><h3>买入逻辑与风险</h3>${thesisList}</div>` : ''}`;
+  } catch (e) {
+    $('#llmPlanDetail').innerHTML = `<div class="note">加载失败：${e}</div>`;
+  }
+}
 
 loadRuns().catch(e => { $('#kpis').innerHTML = `<div class="panel">加载失败：${e}</div>`; });
 </script>

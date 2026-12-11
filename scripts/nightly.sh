@@ -26,7 +26,11 @@ echo "[nightly] start $(date '+%F %T')"
 DAILY_RC=$?
 echo "[nightly] daily.py rc=$DAILY_RC"
 
-# 2) 滚动回测：结束日 = 最近一个已收盘交易日，起始日 = 往前约 3 个月
+# 2) 晚间复盘（对比当日计划 vs 实际行情，LLM 归因）
+"$PY" scripts/evening_review.py >>"log/evening_review.log" 2>&1
+echo "[nightly] evening review rc=$?"
+
+# 3) 滚动回测：结束日 = 最近一个已收盘交易日，起始日 = 往前约 3 个月
 read -r END START <<<"$("$PY" - <<'PY'
 import sys
 from datetime import date, timedelta

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -87,3 +88,121 @@ def api_stats() -> JSONResponse:
 @app.get("/api/health")
 def api_health() -> JSONResponse:
     return JSONResponse({"ok": True, "db": _db()})
+
+
+# ── LLM 相关 API ──
+
+
+@app.get("/api/llm/plans")
+def api_llm_plans(limit: int = 30) -> JSONResponse:
+    """获取最近的 LLM 策略列表。"""
+    import sqlite3
+
+    with sqlite3.connect(_db()) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, as_of, trade_date, market_comment, model_used, tokens_used, "
+            "created_at FROM llm_plan ORDER BY as_of DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return JSONResponse([dict(r) for r in rows])
+
+
+@app.get("/api/llm/plan")
+def api_llm_plan(as_of: str) -> JSONResponse:
+    """获取某日的 LLM 策略详情。"""
+    import sqlite3
+
+    with sqlite3.connect(_db()) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM llm_plan WHERE as_of=?", (as_of,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="该日期无 LLM 策略")
+    result = dict(row)
+    # Parse JSON fields
+    for field in ("orders_json", "validated_orders_json"):
+        if result.get(field):
+            try:
+                result[field] = json.loads(result[field])
+            except (json.JSONDecodeError, TypeError):
+                pass
+    return JSONResponse(result)
+
+
+@app.get("/api/llm/reviews")
+def api_llm_reviews(limit: int = 30) -> JSONResponse:
+    """获取最近的复盘列表。"""
+    import sqlite3
+
+    with sqlite3.connect(_db()) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, date, model_used, tokens_used, created_at FROM llm_review "
+            "ORDER BY date DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return JSONResponse([dict(r) for r in rows])
+
+
+@app.get("/api/llm/review")
+def api_llm_review(date: str) -> JSONResponse:
+    """获取某日的复盘详情。"""
+    import sqlite3
+
+    with sqlite3.connect(_db()) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM llm_review WHERE date=?", (date,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="该日期无复盘记录")
+    result = dict(row)
+    for field in ("adjustments_json", "execution_summary", "pnl_summary"):
+        if result.get(field):
+            try:
+                result[field] = json.loads(result[field])
+            except (json.JSONDecodeError, TypeError):
+                pass
+    return JSONResponse(result)
+
+
+@app.get("/api/paper-tracking")
+def api_paper_tracking(days: int = 30) -> JSONResponse:
+    """获取纸上跟踪对比数据（规则 vs LLM）。"""
+    import sqlite3
+
+    with sqlite3.connect(_db()) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT date, source, symbol, action, weight, entry_price, exit_price, "
+            "ret_pct, pnl, hit_stop, hit_target, hold_days "
+            "FROM paper_tracking ORDER BY date DESC LIMIT ?",
+            (days * 20,),  # ~20 orders per day max
+        ).fetchall()
+    return JSONResponse([dict(r) for r in rows])
+
+
+@app.get("/api/paper-tracking/stats")
+def api_paper_tracking_stats() -> JSONResponse:
+    """纸上跟踪汇总统计：规则 vs LLM 的胜率/收益对比。"""
+    import sqlite3
+
+    with sqlite3.connect(_db()) as conn:
+        conn.row_factory = sqlite3.Row
+        stats = {}
+        for source in ("rule", "llm"):
+            row = conn.execute(
+                "SELECT COUNT(*) as n, "
+                "AVG(CASE WHEN ret_pct IS NOT NULL THEN ret_pct ELSE 0 END) as avg_ret, "
+                "SUM(CASE WHEN ret_pct > 0 THEN 1 ELSE 0 END) as wins, "
+                "SUM(hit_stop) as stops, SUM(hit_target) as targets "
+                "FROM paper_tracking WHERE source=? AND ret_pct IS NOT NULL",
+                (source,),
+            ).fetchone()
+            n = row["n"] or 0
+            stats[source] = {
+                "trades": n,
+                "avg_ret": round(row["avg_ret"] or 0, 2),
+                "win_rate": round((row["wins"] or 0) / max(n, 1) * 100, 1),
+                "stops": row["stops"] or 0,
+                "targets": row["targets"] or 0,
+            }
+    return JSONResponse(stats)

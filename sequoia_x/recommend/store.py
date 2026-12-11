@@ -81,6 +81,53 @@ CREATE TABLE IF NOT EXISTS run_log (
     run_at TEXT, as_of TEXT, trade_date TEXT,
     status TEXT, message TEXT
 );
+
+-- LLM 策略生成记录
+CREATE TABLE IF NOT EXISTS llm_plan (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of TEXT NOT NULL UNIQUE,
+    trade_date TEXT,
+    market_comment TEXT,
+    orders_json TEXT,
+    validated_orders_json TEXT,
+    risk_warning TEXT,
+    model_used TEXT,
+    tokens_used INTEGER,
+    raw_response TEXT,
+    created_at TEXT
+);
+
+-- LLM 晚间复盘记录
+CREATE TABLE IF NOT EXISTS llm_review (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL UNIQUE,
+    plan_as_of TEXT,
+    review_text TEXT,
+    adjustments_json TEXT,
+    execution_summary TEXT,
+    pnl_summary TEXT,
+    model_used TEXT,
+    tokens_used INTEGER,
+    created_at TEXT
+);
+
+-- 纸上跟踪对比表（LLM vs 纯规则）
+CREATE TABLE IF NOT EXISTS paper_tracking (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    source TEXT NOT NULL,  -- 'rule' or 'llm'
+    symbol TEXT,
+    action TEXT,
+    weight REAL,
+    entry_price REAL,
+    exit_price REAL,
+    ret_pct REAL,
+    pnl REAL,
+    hit_stop INTEGER DEFAULT 0,
+    hit_target INTEGER DEFAULT 0,
+    hold_days INTEGER,
+    UNIQUE(date, source, symbol)
+);
 """
 
 
