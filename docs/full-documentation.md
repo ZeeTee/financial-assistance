@@ -1,0 +1,617 @@
+# Sequoia-X · A 股持股推荐系统 — 完整技术文档
+
+> 最后更新：2026-12-12 | 版本：v1.0 + LLM 增强 | 代码：7,556 行 Python | 测试：93 个
+
+---
+
+## 目录
+
+1. [系统概述](#1-系统概述)
+2. [架构总览](#2-架构总览)
+3. [数据层](#3-数据层)
+4. [信号与特征工程](#4-信号与特征工程)
+5. [策略引擎](#5-策略引擎)
+6. [回测引擎](#6-回测引擎)
+7. [LLM 集成](#7-llm-集成)
+8. [看板与 API](#8-看板与-api)
+9. [每日自动化流水线](#9-每日自动化流水线)
+10. [因子研究记录](#10-因子研究记录)
+11. [部署与运维](#11-部署与运维)
+12. [已知局限与风险](#12-已知局限与风险)
+
+---
+
+## 1. 系统概述
+
+Sequoia-X 是一套**沪深主板 A 股持股推荐系统**，覆盖从数据采集、信号计算、策略生成、回测验证、LLM 分析到可视化展示的完整链路。
+
+### 核心能力
+
+| 能力 | 说明 |
+|---|---|
+| **数据采集** | 新浪后复权日线（3054 只 / 1252 万根）、baostock 元数据/指数、东财龙虎榜/两融/大宗/公告 |
+| **信号计算** | 8 个技术策略 + 行业动量 + 资金面因子，宽表向量化，~10s/天 |
+| **策略生成** | 规则引擎（打分/闸门/仓位）+ LLM 增强（deepseek-v4.1-flash），双轨并行 |
+| **回测验证** | 逐日推进、T+1、限价成交、止损/目标/到期、四项自检、无未来函数测试 |
+| **晚间复盘** | 计划 vs 实际对比、LLM 归因分析、明日调整建议 |
+| **可视化** | FastAPI + ECharts 六页看板 + LLM 策略 tab，可接入自建工具箱 |
+| **纸上跟踪** | 规则 vs LLM 决策对比，30 天累计统计胜率/收益 |
+
+### 设计原则
+
+1. **Python 算数，LLM 说话**：所有数值（价格/仓位/止损）由确定性代码计算，LLM 只做文本推理
+2. **回测与实盘共用 `generate_plan`**：避免"回测赚钱、实盘不赚"的双逻辑陷阱
+3. **点对点（PIT）严格**：信号只用 `<= as_of` 的数据，无未来函数
+4. **优雅降级**：LLM 失败 → 回退纯规则；数据缺失 → 标注降级策略
+
+---
+
+## 2. 架构总览
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                        每日自动化流水线                               │
+│                                                                     │
+│  01:00 daily.py                    20:00 evening_review.py         │
+│  ┌──────────────────────┐           ┌──────────────────────┐        │
+│  │ 1. 数据同步（增量）   │           │ 1. 拉取当日实际行情   │        │
+│  │ 2. 特征计算（33列）   │           │ 2. 对比计划 vs 执行   │        │
+│  │ 3. 规则策略生成       │           │ 3. LLM 复盘归因      │        │
+│  │ 4. LLM 增强策略      │           │ 4. 更新纸上跟踪      │        │
+│  │ 5. 台账结算（5/10/20d）│          │ 5. 保存复盘记录      │        │
+│  │ 6. 飞书推送           │           └──────────────────────┘        │
+│  └──────────────────────┘                                           │
+│           ↓                            ↓                            │
+│  ┌─────────────────────────────────────────────────────────┐        │
+│  │              SQLite (data/sequoia_v2.db)                │        │
+│  │  stock_daily · features · rec · llm_plan · llm_review   │        │
+│  │  bt_run/trade/equity · paper_tracking · lhb · margin    │        │
+│  └─────────────────────────────────────────────────────────┘        │
+│           ↓                                                         │
+│  ┌─────────────────────────────────────────────────────────┐        │
+│  │         FastAPI 看板 (127.0.0.1:8787)                   │        │
+│  │  概览 · 交易明细 · 每日策略 · 归因 · 实盘/纸上 · LLM    │        │
+│  │         ↕ 反向代理                                       │        │
+│  │  在线工具箱 (127.0.0.1:8080/tools/sequoia-x/app/)      │        │
+│  └─────────────────────────────────────────────────────────┘        │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 模块依赖关系
+
+```
+core/boards.py          ← 板块/涨跌停规则（单一事实来源）
+core/config.py          ← Settings（所有可调参数）
+    ↓
+data/engine.py          ← DataEngine（SQLite 读写、同步）
+recommend/store.py      ← Store（扩展表：meta/calendar/index/lhb/margin/rec/llm_*）
+    ↓
+recommend/signals.py    ← SignalEngine（宽表向量化信号）
+recommend/features.py   ← FeatureEngine（信号 + 资金面 + 市场状态 → 33列特征）
+recommend/scoring.py    ← 打分 + 选股
+recommend/regime.py     ← 市场闸门 + 宽度
+recommend/sizing.py     ← 风险预算仓位 + 成本闸门
+recommend/planner.py    ← generate_plan()（回测/实盘共用入口）
+recommend/report.py     ← Markdown 日报渲染
+recommend/llm_strategy.py ← LLM 策略生成 + 校验 + 复盘
+    ↓
+backtest/fills.py       ← 成交模型（限价/止损/目标/到期/T+1/一字板）
+backtest/simulator.py   ← 逐日模拟器（分批止盈/移动止损/冷却）
+backtest/metrics.py     ← 指标计算（收益/回撤/夏普/归因）
+backtest/store.py       ← 回测落库（bt_*）
+backtest/run.py         ← CLI 入口
+    ↓
+web/app.py              ← FastAPI 路由（14 个端点）
+web/queries.py          ← SQL → JSON 查询层
+web/static/index.html   ← 单页看板（ECharts）
+```
+
+---
+
+## 3. 数据层
+
+### 3.1 数据源
+
+| 数据 | 来源 | 接口 | 历史范围 | 更新频率 |
+|---|---|---|---|---|
+| 日线（后复权） | 新浪 | `stock_zh_a_hist_sina` | 上市至今 | 每日增量 |
+| 元数据 | baostock | `query_stock_basic` + `query_stock_industry` | 当前快照 | 每日 |
+| 交易日历 | baostock | `query_trade_dates` | 2022~2027 | 每日 |
+| 沪深300 | baostock | `query_history_k_data_plus` | 2023-06 至今 | 每日 |
+| 龙虎榜 | 东财数据中心 | `stock_lhb_detail_em` | 2023-12 至今 | 每日 |
+| 融资融券 | 东财数据中心 | `stock_margin_detail_sse/szse` | 2023-12 至今 | 每日 |
+| 定增公告 | 东财数据中心 | `stock_qbzf_em` | 近期 | 每日 |
+
+> ⚠️ baostock 在 8 进程并发拉取后被风控拉黑（错误 `10001011`），日线已切换到新浪通道。
+
+### 3.2 数据库表结构
+
+| 表 | 行数 | 说明 |
+|---|---|---|
+| `stock_daily` | 12,527,151 | 后复权日线（主数据） |
+| `stock_meta` | 3,490 | 代码/名称/IPO/板块/ST/行业 |
+| `trade_calendar` | 1,496 | 交易日历 |
+| `index_daily` | 853 | 沪深300 日线 |
+| `features` | 15,262 | 每日每票 33 列特征向量 |
+| `lhb` | 52,371 | 龙虎榜明细 |
+| `margin` | 2,814,741 | 融资融券明细 |
+| `rec` / `rec_settlement` | 15 / 45 | 推荐台账 + 5/10/20日结算 |
+| `llm_plan` | 1 | LLM 策略记录 |
+| `llm_review` | 1 | LLM 复盘记录 |
+| `paper_tracking` | 0 | 规则 vs LLM 纸上跟踪 |
+| `bt_run/trade/equity/plan` | 25/1985/4726/4726 | 回测数据 |
+
+### 3.3 数据口径
+
+- **后复权**：价格是虚拟价（茅台 11756 而非 1532），但乘性因子日内恒定 → 涨跌幅/止损/涨跌停判定正确
+- **幸存者偏差**：不含退市股历史
+- **ST 状态**：只有当前值，无历史快照
+- **行业分类**：证监会二级（81 类），100% 覆盖
+
+---
+
+## 4. 信号与特征工程
+
+### 4.1 技术信号（`signals.py`）
+
+6 个价格型策略 + 2 个实验性信号（默认关闭），全部宽表向量化计算：
+
+| 信号 | 条件 | 持有期 | 默认 |
+|---|---|---|---|
+| `turtle` | 突破20日高 + 成交额>1亿 + 阳线 + 真涨 | 20d | ✅ |
+| `ma_volume` | MA5上穿MA20 + 量>1.5倍均量 | 10d | ✅ |
+| `rps` | 120日涨幅分位≥90 + 距120日高<10% | 20d | ✅ |
+| `htf` | 40日振幅>1.6 + 10日收敛<1.15 + 缩量 | 10d | ✅（实测0命中） |
+| `shakeout` | 昨日涨停 + 今日收阴放量 + 不破昨收 | 5d | ✅（实测0命中） |
+| `uptrend_ld` | MA20>MA60 + 放量跌停 | 10d | ✅ |
+| `industry_momentum` | 行业20日收益分位≥80 + 行业内≥70 | 20d | ❌（实测为负） |
+| `breakout_60` | 突破60日高 + 放量 + MA60上方 | 20d | ❌（实测为负） |
+
+### 4.2 特征向量（`features.py`）
+
+每日每票 33 列标准化特征，供 LLM 消费：
+
+```
+技术面(15): close, pct1d/5/20, atr14_pct, ma5/20/60, vol_ratio,
+            dist_high60, rps, ind_rank, within_rank
+策略命中(8): hit_turtle/ma_volume/rps/htf/shakeout/uptrend_ld/industry/breakout60
+聚合(2):    n_hits, score
+资金面(2):  fin_bal_chg5, lhb_net_ratio
+市场状态(3): market_regime, market_breadth_up_ratio, csi300_ma20_pos
+元信息(3):  name, industry, float_mktcap
+```
+
+### 4.3 打分体系（`scoring.py`）
+
+```
+score = Σ(命中信号 × 权重) + 量价加减分
+
+权重: rps=1.2, turtle=1.0, ma_volume=1.0, htf=0.9, shakeout=0.8, uptrend_ld=0.7
+加分: 贴近60日高(+0.3), 温和放量(+0.2), 成交额≥2亿(+0.2), 20日涨>0(+0.1)
+减分: 20日涨>40%(-0.3), 振幅>15%(-0.2), 股价<2元(-0.5)
+```
+
+入选门槛：`score ≥ 1.0`，取前 8 只，同行业最多 2 只。
+
+---
+
+## 5. 策略引擎
+
+### 5.1 市场闸门（`regime.py`）
+
+| 条件 | 仓位上限 |
+|---|---|
+| close > MA20 > MA60 | 80%（bull） |
+| close > MA20, MA20 < MA60 | 50%（weak_bull） |
+| close < MA20 | 30%（bear） |
+| close < MA60 且 MA20 < MA60 | 0%（deep_bear） |
+
+宽度修正：上涨占比 <35% → 减半；>65% → +10pp。空仓时不被宽度抬高。
+
+### 5.2 仓位计算（`sizing.py`）
+
+```python
+stop_pct  = clamp(2 × ATR14 / close, 4%, 8%)
+weight    = min(risk_per_trade / stop_pct, max_single_weight)  # 0.5% / stop_pct, ≤15%
+entry     = [close × 0.985, close × 1.02]
+target1   = close + 2 × (close - stop)   # 2R
+target2   = close + 3 × (close - stop)   # 3R
+```
+
+- 总权重归一到闸门上限
+- 单票 < 5% 丢弃（碎单成本过高）
+- 成本闸门：2R 预期收益 < 3× 往返成本 → 不做（默认关闭）
+
+### 5.3 v2 迭代机制（默认全部关闭）
+
+经 8 组对照实验验证，以下机制均未稳定改善收益，默认关闭但保留代码：
+
+| 机制 | 参数 | 实验结论 |
+|---|---|---|
+| 2R 减半止盈 | `partial_exit_fraction` | 砍掉大赢家（+12.5% → +2.1%） |
+| 移动止损 | `trailing_atr_mult` | 同上 |
+| 清仓冷却 | `reentry_cooldown_days` | 省成本但错过机会 |
+| 每日开仓上限 | `max_new_per_day` | 降低换手但收益未改善 |
+| 高确信度门槛 | `entry_min_score` | 参数孤岛，±0.2 翻 11pp |
+
+详见 [strategy-v2.md](strategy-v2.md)。
+
+---
+
+## 6. 回测引擎
+
+### 6.1 成交模型（`fills.py`）
+
+**买入**（T 日信号 → T+1 执行）：
+- 停牌/一字涨停 → 放弃
+- 开盘 > entry_high → 放弃
+- 否则以开盘价成交，单笔 ≤ 当日成交量 1%
+
+**卖出**（止损优先）：
+- 开盘 ≤ stop → 以开盘价卖（跳空）
+- 盘中 low ≤ stop → 以 stop 卖
+- 开盘 ≥ target → 以开盘价卖
+- 盘中 high ≥ target → 以 target 卖
+- 同日触止损+目标 → 按止损（保守）
+- 一字跌停 → 卖不掉，顺延
+- 到期 → 收盘价卖
+
+**成本**：佣金万2.5 + 印花税千0.5 + 滑点0.1% + 最低佣金5元
+
+### 6.2 模拟器特性（`simulator.py`）
+
+- 分批止盈（2R 减半 + 余仓移动止损）
+- 清仓冷却期
+- 每日开仓上限
+- 估值用前向填充收盘价（停牌不置零）
+- 期末按最后有效 K 线平仓
+
+### 6.3 自检（`verify_backtest.py`）
+
+1. **对账**：期末权益 = 初始 + Σpnl（容差按笔数）
+2. **成交价合法性**：每笔 ∈ [low, high]
+3. **T+1**：卖出日 > 买入日
+4. **无负现金**
+
+### 6.4 三年回测结果（2023-12 ~ 2026-12，10万本金）
+
+| 指标 | 数值 |
+|---|---|
+| 总收益 | +13.48%（年化 +4.31%） |
+| 最大回撤 | −22.53%（293 天） |
+| 夏普 | 0.23 |
+| 成交 | 327 笔腿，胜率 32.7%，盈亏比 1.13 |
+| 平均仓位 | 36.4% |
+| 沪深300 | +14.68%，超额 −1.20%，Beta 0.38 |
+
+年度：2024 −7.05%、2025 +2.56%、2026 +17.29%。
+
+完整记录：[records/v1_3y/](../records/v1_3y/summary.md)
+
+---
+
+## 7. LLM 集成
+
+### 7.1 架构
+
+```
+FeatureEngine.compute(as_of)
+        ↓ 33列特征 × 3052只
+Top 15 candidates (by score)
+        ↓ JSON
+LLMStrategyEngine.generate_plan()
+        ↓ Prompt (市场状态 + 候选特征 + 因子统计 + 约束)
+deepseek-v4.1-flash-1017
+        ↓ JSON response
+Python 校验层
+  • stop/target/entry ← Python ATR 计算（覆盖 LLM 值）
+  • weight ≤ max_single_weight
+  • 总权重 ≤ 闸门上限
+        ↓
+validated_orders → llm_plan 表
+```
+
+### 7.2 API 配置
+
+```
+端点: https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1
+模型: deepseek-v4.1-flash-1017（默认）
+备选: qwen3.7-plus, qwen3.8-flash, qwen3.7-max
+Key:  DSH credentials → QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY
+格式: OpenAI 兼容（response_format=json_object）
+```
+
+### 7.3 安全护栏
+
+| 风险 | 防护 |
+|---|---|
+| LLM 编造价格 | stop/target/entry 全部由 Python 计算，LLM 值被覆盖 |
+| LLM 超配 | weight 封顶 max_single_weight，总和归一 |
+| LLM 调用失败 | try/except → 降级到纯规则策略 |
+| LLM 输出非法 JSON | 直接解析 + ```json 块提取双重容错 |
+| 审计 | raw_response 完整存入 llm_plan 表 |
+
+### 7.4 晚间复盘
+
+```
+evening_review.py
+  ├─ 读取当日规则计划 + LLM 计划
+  ├─ 拉取次日实际行情（OHLC）
+  ├─ 匹配：filled / hit_stop / hit_target / ret_pct
+  ├─ 更新 paper_tracking 表
+  └─ LLM 复盘：
+      • 哪些决策正确/错误
+      • 未预见的风险
+      • 明日调整建议
+```
+
+实测效果：LLM 成功发现了"持仓与仓位上限矛盾"的风控隐患。
+
+---
+
+## 8. 看板与 API
+
+### 8.1 技术栈
+
+- **后端**：FastAPI + uvicorn（127.0.0.1:8787）
+- **前端**：单页 HTML + 本地 ECharts（1MB vendored）
+- **数据**：SQLite 直查，无缓存层
+
+### 8.2 API 端点
+
+| 端点 | 说明 |
+|---|---|
+| `GET /api/runs` | 回测运行列表 |
+| `GET /api/overview?run=N` | KPI + 净值曲线 + 回撤 + 分月 + 归因 |
+| `GET /api/trades?run=N&strategy=&industry=` | 成交明细（可筛选） |
+| `GET /api/plan_dates?run=N` | 计划日期列表 |
+| `GET /api/plan?as_of=&run=N` | 某日计划详情 |
+| `GET /api/live` | 实盘：最新计划 + 未平仓推荐 + 结算统计 |
+| `GET /api/stats` | 推荐台账统计（5/10/20日） |
+| `GET /api/llm/plans?limit=N` | LLM 策略列表 |
+| `GET /api/llm/plan?as_of=` | LLM 策略详情（含校验标记） |
+| `GET /api/llm/reviews?limit=N` | 复盘列表 |
+| `GET /api/llm/review?date=` | 复盘详情 |
+| `GET /api/paper-tracking?days=N` | 纸上跟踪明细 |
+| `GET /api/paper-tracking/stats` | 规则 vs LLM 对比统计 |
+| `GET /api/health` | 健康检查 |
+
+### 8.3 看板页面
+
+| Tab | 内容 |
+|---|---|
+| 概览 | KPI 卡片、净值 vs 沪深300、回撤面积图、分月收益 |
+| 交易明细 | 可按策略/行业筛选，CSV 导出 |
+| 每日策略 | 选日期查看 plan（买入区间/止损/目标/权重） |
+| 归因 | 策略贡献柱状图、行业饼图、最赚/最亏各5笔 |
+| 实盘/纸上 | 最新计划、未平仓推荐、5/10/20日结算统计 |
+| 🤖 LLM 策略 | 规则vsLLM对比、LLM策略详情（含校验标记）、复盘记录 |
+| 参数与假设 | 成本、滑点、成交规则、偏差声明 |
+
+### 8.4 工具箱集成
+
+通过反向代理挂载到自建工具箱：
+
+```
+/tools/sequoia-x/       → 入口页（KPI 摘要 + 链接）
+/tools/sequoia-x/app/   → 完整看板（反向代理 → 127.0.0.1:8787）
+```
+
+实现：`integrations/toolbox/server/proxy.ts`（流式转发，同源 CSP）。
+
+---
+
+## 9. 每日自动化流水线
+
+### 9.1 晨间（01:00）
+
+```bash
+scripts/nightly.sh
+  ├─ daily.py
+  │   ├─ 交易日判断（非交易日 exit 0）
+  │   ├─ 增量同步（新浪，逐票补齐）
+  │   ├─ 特征计算（3052只 × 33列）
+  │   ├─ 规则策略 → plan.json + report.md + rec 表
+  │   ├─ LLM 增强策略 → llm_plan 表
+  │   ├─ 纸上跟踪记录 → paper_tracking 表
+  │   ├─ 台账结算（5/10/20日）
+  │   └─ 飞书推送
+  ├─ evening_review.py（前一交易日复盘）
+  └─ 滚动回测（最近3个月，~5分钟）
+```
+
+### 9.2 部署方式
+
+**systemd timer**（推荐）：
+```bash
+sudo cp deploy/nightly.service deploy/nightly.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nightly.timer
+```
+
+**cron**：
+```cron
+0 1 * * * /path/to/scripts/nightly.sh >> log/cron.log 2>&1
+```
+
+### 9.3 看板服务
+
+```bash
+# pm2（推荐，自动重启）
+pm2 start .venv/bin/uvicorn --name sequoia-dashboard --interpreter none \
+    -- sequoia_x.web.app:app --host 127.0.0.1 --port 8787
+pm2 save
+
+# 或 systemd
+sudo cp deploy/sequoia-dashboard.service /etc/systemd/system/
+sudo systemctl enable --now sequoia-dashboard
+```
+
+---
+
+## 10. 因子研究记录
+
+### 10.1 龙虎榜净买因子
+
+- **数据**：52,371 条，2023-12 ~ 2026-12
+- **因子**：净买额 / 流通市值 × 100%
+- **结论**：❌ 不可交易。信息全在隔夜跳空里，次日开盘买入后排序反转。
+- 详细：[records/factor_lhb/summary.md](../records/factor_lhb/summary.md)
+
+### 10.2 融资余额变化率因子
+
+- **数据**：2,814,741 条，2023-12 ~ 2026-12
+- **因子**：融资余额 5 日变化率
+- **结论**：❌ 无效。Q5−Q1 的 T+1 超额仅 −0.01%，五分位间无单调关系。
+- 详细：[records/factor_margin/summary.md](../records/factor_margin/summary.md)
+
+### 10.3 策略迭代实验
+
+8 组对照实验（2026全年，10万本金），无一稳定超过基线：
+
+| 变体 | 收益 | 回撤 | 夏普 |
+|---|---|---|---|
+| 基线 | **−0.70%** | −15.03% | **−0.19** |
+| 全特性 v2 | −5.78% | −10.08% | −1.41 |
+| 低回撤 v3b | −1.94% | −8.28% | −0.50 |
+| 高门槛 v4 | +6.01%* | −8.90% | 0.45 |
+
+*v4 的 +6.01% 是参数孤岛（±0.2 → −3.3%/−5.2%），2025样本外超额 −15.16%。
+
+详细：[strategy-v2.md](strategy-v2.md)
+
+---
+
+## 11. 部署与运维
+
+### 11.1 首次部署
+
+```bash
+# 1. 克隆 & 安装
+git clone git@github.com:ZeeTee/financial-assistance.git
+cd financial-assistance
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+
+# 2. 配置
+cp .env.example .env
+# 编辑 .env：填 FEISHU_WEBHOOK_URL
+
+# 3. 初始化数据（约35分钟）
+.venv/bin/python scripts/seed_data.py        # 日历 + 元数据 + 指数
+.venv/bin/python scripts/fetch_history.py    # 全市场日线
+
+# 4. 验证
+.venv/bin/python daily.py --dry-run          # 出今日策略（不落库）
+.venv/bin/python -m pytest                   # 93 个测试
+
+# 5. 启动看板
+.venv/bin/uvicorn sequoia_x.web.app:app --host 127.0.0.1 --port 8787
+```
+
+### 11.2 日常运维
+
+```bash
+# 手动出策略
+.venv/bin/python daily.py --as-of 2026-12-08
+
+# 手动复盘
+.venv/bin/python scripts/evening_review.py --date 2026-12-08
+
+# 回测
+.venv/bin/python -m sequoia_x.backtest.run --start 2026-01-01 --end 2026-12-08 \
+    --initial-cash 100000 --name my_run
+
+# 自检
+.venv/bin/python scripts/verify_backtest.py --run-id <id>
+
+# 导出记录
+.venv/bin/python scripts/export_run.py --run-id <id> --out records/my_run
+```
+
+### 11.3 文件清单
+
+```
+daily.py                          晨间任务入口
+scripts/
+  seed_data.py                    初始化数据
+  fetch_history.py                全市场日线回填
+  nightly.sh                      夜间编排
+  evening_review.py               晚间复盘
+  analyze_lhb.py                  龙虎榜因子研究
+  analyze_margin.py               两融因子研究
+  compute_features.py             批量特征计算
+  export_run.py                   回测记录导出
+  verify_backtest.py              回测自检
+sequoia_x/
+  core/boards.py                  板块/涨跌停规则
+  core/config.py                  Settings
+  data/engine.py                  DataEngine
+  recommend/
+    store.py                      存储层（18张表）
+    signals.py                    宽表信号引擎
+    features.py                   特征工程管道
+    scoring.py                    打分选股
+    regime.py                     市场闸门
+    sizing.py                     仓位计算
+    planner.py                    generate_plan()
+    report.py                     Markdown 渲染
+    llm_strategy.py               LLM 策略 + 校验 + 复盘
+  backtest/
+    fills.py                      成交模型
+    simulator.py                  逐日模拟器
+    metrics.py                    指标计算
+    store.py                      回测落库
+    run.py                        CLI
+  web/
+    app.py                        FastAPI（14端点）
+    queries.py                    SQL→JSON
+    static/index.html             看板（7 tab）
+    static/echarts.min.js         图表库
+deploy/
+  nightly.service/timer           systemd 定时任务
+  sequoia-dashboard.service       看板服务
+  README.md                       部署说明
+integrations/toolbox/             工具箱集成
+docs/
+  system-overview.md              系统说明
+  strategy-v2.md                  策略迭代实验
+  llm-integration-plan.md         LLM 集成规划
+tests/                            93 个测试
+records/                          回测记录 + 因子研究
+```
+
+---
+
+## 12. 已知局限与风险
+
+### 12.1 策略层面
+
+- **无正期望**：三年回测超额 −1.20%，2026 年靠低仓位躲跌才打平基准
+- **信号衰减**：所有技术信号在 2025-2026 的 A 股没有稳定横截面预测力
+- **参数敏感**：min_score ±0.2 导致年收益翻 11pp，过拟合风险高
+- **HTF/Shakeout 长期 0 命中**：条件互斥，形同虚设
+
+### 12.2 数据层面
+
+- **幸存者偏差**：不含退市股
+- **ST 无历史**：只有当前状态
+- **baostock 被封**：日线依赖新浪，若新浪也封则断数据
+- **东财限流**：push2 系列接口不可用，仅数据中心可用
+
+### 12.3 LLM 层面
+
+- **Token 成本**：每日 ~15k tokens（晨间 8k + 晚间 2k），DeepSeek Flash 约 ¥0.02/天
+- **延迟**：单次调用 4-8 秒，网络不稳时可能超时
+- **幻觉风险**：虽有校验层，但 thesis/risks 文本无法自动验证
+- **API 变更**：Qwen Token Plan 是内部接口，可能随时调整
+
+### 12.4 工程层面
+
+- **单机部署**：无高可用，机器挂了即停
+- **SQLite 并发**：写入时锁表，多进程写入需 WAL 模式
+- **内存**：SignalEngine.prepare() 峰值 ~500MB，1GB 机器需注意
+- **无自动下单**：纯纸上跟踪，不涉及券商接口
+
+### 12.5 免责声明
+
+> 本项目仅用于研究与工程实践，**不构成任何投资建议**。
+> 历史回测不代表未来收益。在投入真实资金前，请先纸上跟踪足够长的周期，并自行承担所有风险。

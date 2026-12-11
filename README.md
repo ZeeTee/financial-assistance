@@ -3,6 +3,8 @@
 沪深主板（600/601/603/605 · 000/001/002/003）的量化选股、持仓建议、逐日回测与本地看板。
 规则驱动、数据本地、结果可复算——**不做自动交易，也不是投资建议**。
 
+> 📖 **完整技术文档**：[docs/full-documentation.md](docs/full-documentation.md)（架构、数据流、API、部署、因子研究）
+
 > 本项目基于 [sngyai/Sequoia-X](https://github.com/sngyai/Sequoia-X)（MIT）重构扩展：
 > 替换了数据源、补了板块/涨跌停规则、加了推荐引擎、回测引擎、台账结算与看板。
 
