@@ -110,6 +110,12 @@ def main() -> int:
     ).prepare()
     log(f"载入 {engine.bars['close'].shape[1]} 只 / {len(engine.dates)} 根 K 线")
 
+    # 计算并保存当日特征（供 LLM 消费）
+    from sequoia_x.recommend.features import FeatureEngine
+    feat_engine = FeatureEngine(store, engine, settings)
+    n_feat = feat_engine.save(as_of)
+    log(f"特征表已更新：{n_feat} 只股票")
+
     plan = planner.generate_plan(store, engine, as_of, settings)
     plan["data_ready"] = ok
     plan["data_detail"] = detail
