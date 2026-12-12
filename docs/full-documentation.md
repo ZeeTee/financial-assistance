@@ -50,7 +50,7 @@ Sequoia-X 是一套**沪深主板 A 股持股推荐系统**，覆盖从数据采
 
 ![Sequoia-X 分层架构图](architecture.png)
 
-> 上图由 `scripts/draw_architecture.py` 生成（`docs/architecture.png`）。下面为等价的文本版。
+> 精确版由 `scripts/draw_architecture.py` 生成（`docs/architecture.png`）；另有一张 wan2.7-image-pro 生成的插画版 `docs/architecture_wan.png`（文字以精确版为准）。下面为等价的文本版。
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
