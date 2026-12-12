@@ -10,6 +10,21 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 mkdir -p log data/plans data/reports
 
+# ── 环境变量（cron 不加载 .bashrc，需显式注入）──
+export PYTHONUNBUFFERED=1
+# 从 .env 加载项目配置
+if [ -f .env ]; then
+  set -a; source .env; set +a
+fi
+# 从 DSH credentials 注入 LLM API key
+CREDS="$HOME/.dsh/.credentials.yaml"
+if [ -f "$CREDS" ]; then
+  QWEN_KEY=$(grep 'QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY' "$CREDS" | cut -d: -f2- | tr -d ' ')
+  if [ -n "$QWEN_KEY" ]; then
+    export QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY="$QWEN_KEY"
+  fi
+fi
+
 LOCK=/tmp/sequoia-nightly.lock
 exec 9>"$LOCK"
 if ! flock -n 9; then
