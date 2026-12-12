@@ -9,17 +9,23 @@ from __future__ import annotations
 import pandas as pd
 
 # 策略权重：定增不是价格信号，只在实盘作为催化剂标签，不参与打分
-STRATEGY_WEIGHTS: dict[str, float] = {
-    "rps": 1.2,
-    "turtle": 1.0,
-    "ma_volume": 1.0,
-    "high_tight_flag": 0.9,
-    "limit_up_shakeout": 0.8,
-    "uptrend_limit_down": 0.7,
-    # 新信号（2026-12 加入）
-    "industry_momentum": 1.1,
-    "breakout_60": 1.0,
+# 权重从信号注册表动态读取；这里保留作为 fallback（兼容旧列名映射）
+_LEGACY_WEIGHT_MAP = {
+    "high_tight_flag": "htf",
+    "limit_up_shakeout": "shakeout",
+    "uptrend_limit_down": "uptrend_ld",
+    "breakout_60": "breakout_60",
 }
+
+def _get_strategy_weights(disabled: set[str] | None = None) -> dict[str, float]:
+    """从信号注册表获取权重，兼容旧列名。"""
+    from sequoia_x.recommend.signal_base import get_signal_weights
+    weights = get_signal_weights(disabled)
+    # 补充旧列名映射（features 表可能用旧名）
+    for old, new in _LEGACY_WEIGHT_MAP.items():
+        if new in weights and old not in weights:
+            weights[old] = weights[new]
+    return weights
 
 DEFAULT_MIN_SCORE = 1.0
 DEFAULT_TOP = 8
@@ -44,7 +50,7 @@ def score_frame(frame: pd.DataFrame, disabled: set[str] | None = None) -> pd.Dat
 
     out = frame.copy()
     off = disabled or set()
-    weights = {k: v for k, v in STRATEGY_WEIGHTS.items() if k not in off}
+    weights = _get_strategy_weights(off)
     hit_cols = {f"hit_{k}": v for k, v in weights.items() if f"hit_{k}" in out.columns}
 
     base = pd.Series(0.0, index=out.index)

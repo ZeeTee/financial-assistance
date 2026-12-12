@@ -184,16 +184,44 @@ web/static/index.html   ← 单页看板（ECharts）
 
 6 个价格型策略 + 2 个实验性信号（默认关闭），全部宽表向量化计算：
 
-| 信号 | 条件 | 持有期 | 默认 |
+### 架构：可插拔信号框架
+
+每个信号是 `signal_base.BaseSignal` 的独立子类，自动注册到全局 `SIGNAL_REGISTRY`。
+新增信号只需在 `signals/` 下加一个文件、继承 `BaseSignal`、实现 `compute(ctx)` —— 无需改动任何核心代码。
+
+```python
+class MySignal(BaseSignal):
+    name = "my_signal"
+    weight = 0.9
+    min_bars = 20
+    description = "我的自定义信号"
+
+    def compute(self, ctx: SignalContext) -> pd.Series:
+        return (ctx.close.iloc[-1] > ctx.ma20.iloc[-1]) & ...
+```
+
+配置：`.env` 中 `DISABLED_SIGNALS=htf,shakeout` 可禁用指定信号；**默认全部启用**。
+
+### 16 个信号一览
+
+| 信号 | 权重 | 条件 | 来源 |
 |---|---|---|---|
-| `turtle` | 突破20日高 + 成交额>1亿 + 阳线 + 真涨 | 20d | ✅ |
-| `ma_volume` | MA5上穿MA20 + 量>1.5倍均量 | 10d | ✅ |
-| `rps` | 120日涨幅分位≥90 + 距120日高<10% | 20d | ✅ |
-| `htf` | 40日振幅>1.6 + 10日收敛<1.15 + 缩量 | 10d | ✅（实测0命中） |
-| `shakeout` | 昨日涨停 + 今日收阴放量 + 不破昨收 | 5d | ✅（实测0命中） |
-| `uptrend_ld` | MA20>MA60 + 放量跌停 | 10d | ✅ |
-| `industry_momentum` | 行业20日收益分位≥80 + 行业内≥70 | 20d | ❌（实测为负） |
-| `breakout_60` | 突破60日高 + 放量 + MA60上方 | 20d | ❌（实测为负） |
+| `rps` | 1.2 | 120日涨幅分位≥90 + 距120日高<10% | 原有 |
+| `turtle` | 1.0 | 突破20日高 + 成交额>1亿 + 阳线 + 真涨 | 原有 |
+| `ma_volume` | 1.0 | MA5上穿MA20 + 量>1.5倍均量 | 原有 |
+| `industry_momentum` | 1.1 | 行业20日收益前20% + 行业内前30% | 原有 |
+| `breakout_60` | 1.0 | 突破60日高 + 放量 + 站上MA60 | 原有 |
+| `htf` | 0.9 | 40日振幅大后10日收敛 + 缩量 | 原有 |
+| `shakeout` | 0.8 | 昨日涨停 + 今日阴线放量 + 不破昨收 | 原有 |
+| `uptrend_ld` | 0.7 | 上升趋势(MA20>MA60)中放量跌停 | 原有 |
+| `macd_cross` | 0.9 | MACD金叉(DIF上穿DEA) + 柱由负转正 | **新增** |
+| `boll_squeeze` | 0.9 | 布林带宽度创20日新低 + 收盘突破上轨 | **新增** |
+| `obv_trend` | 0.8 | OBV的MA20连续上升 + 价格站上MA20 | **新增** |
+| `vol_price_div` | 0.8 | 价格创20日新低 + 成交量低于前次低点 | **新增** |
+| `rsi_bounce` | 0.8 | RSI(14)从<30回升至≥30 + 站上MA20 | **新增** |
+| `gap_up` | 0.8 | 向上跳空>2% + 收盘填补>50% + 放量 | **新增** |
+| `kdj_cross` | 0.7 | KDJ金叉(K上穿D) + J值<30(超卖区) | **新增** |
+| `mean_revert` | 0.7 | 价格<MA20−2σ + RSI<25(极端超卖) | **新增** |
 
 ### 4.2 特征向量（`features.py`）
 
