@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS features (
     n_hits INTEGER, score REAL,
     fin_bal_chg5 REAL, lhb_net_ratio REAL,
     market_regime TEXT, market_breadth_up_ratio REAL, csi300_ma20_pos TEXT,
-    name TEXT, industry TEXT, float_mktcap REAL,
+    name TEXT, industry TEXT, turnover_amt REAL,
     PRIMARY KEY (date, symbol)
 );
 """
@@ -91,9 +91,10 @@ class FeatureEngine:
         frame["name"] = meta["name"].reindex(frame.index).fillna("")
         frame["industry"] = meta["industry"].reindex(frame.index).fillna("未知")
 
-        # 流通市值近似：close * volume / turnover_rate（若有）
-        # 简化：直接用 turnover（成交额）作为流动性代理
-        frame["float_mktcap"] = frame["turnover"]  # 近似，非精确
+        # 注意：这里是"成交额"（turnover），不是流通市值。
+        # 真实流通市值需要流通股本，当前数据源没有稳定字段，
+        # 与其给 LLM 一个名字错误的值，不如如实叫成交额。
+        frame["turnover_amt"] = frame["turnover"]
 
         # 6. 整理输出列
         out_cols = [
@@ -107,7 +108,7 @@ class FeatureEngine:
             "n_hits", "score",
             "fin_bal_chg5", "lhb_net_ratio",
             "market_regime", "market_breadth_up_ratio", "csi300_ma20_pos",
-            "name", "industry", "float_mktcap",
+            "name", "industry", "turnover_amt",
         ]
         # 重命名 hit 列以匹配 schema
         rename_map = {
@@ -146,7 +147,7 @@ class FeatureEngine:
             "n_hits", "score",
             "fin_bal_chg5", "lhb_net_ratio",
             "market_regime", "market_breadth_up_ratio", "csi300_ma20_pos",
-            "name", "industry", "float_mktcap",
+            "name", "industry", "turnover_amt",
         ]
         available = [c for c in cols if c in df.columns]
         placeholders = ",".join(["?"] * len(available))

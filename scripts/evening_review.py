@@ -50,11 +50,19 @@ def main() -> int:
     print(f"[review] 复盘日期: {review_date}", flush=True)
 
     # 1. 获取当日规则计划
-    plan_path = Path(f"data/plans/{review_date}.json")
+    # 注意：daily.py 以 trade_date（T+1）命名计划文件，而复盘以 as_of（T）为键，
+    # 两者不同，需要按 trade_date 去找。
     rule_plan = {}
-    if plan_path.exists():
-        rule_plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    else:
+    plan_trade_date = store.next_trading_day(review_date) or review_date
+    for candidate in (plan_trade_date, review_date):
+        plan_path = Path(f"data/plans/{candidate}.json")
+        if plan_path.exists():
+            loaded = json.loads(plan_path.read_text(encoding="utf-8"))
+            # 确认是同一个信号日（避免拿到别的日期的计划）
+            if loaded.get("as_of") == review_date:
+                rule_plan = loaded
+                break
+    if not rule_plan:
         # 尝试从 bt_plan 获取
         with store._conn() as conn:
             row = conn.execute(
@@ -106,11 +114,8 @@ def main() -> int:
         target1 = order.get("target1", 0)
         ref_close = order.get("ref_close", 0)
 
+        # 成交判定：T+1 开盘价落在买入区间内才算买入
         filled = entry_low <= bar["open"] <= entry_high if entry_high > 0 else False
-        hit_stop = bar["low"] <= stop if stop > 0 else False
-        hit_target = bar["high"] >= target1 if target1 > 0 else False
-
-        ret_pct = (bar["close"] / ref_close - 1) * 100 if ref_close > 0 else 0
 
         exec_record = {
             "symbol": sym,
@@ -118,24 +123,66 @@ def main() -> int:
             "filled": filled,
             "open": bar["open"],
             "close": bar["close"],
-            "hit_stop": hit_stop,
-            "hit_target": hit_target,
-            "ret_pct": round(ret_pct, 2),
         }
+        if not filled:
+            # 未成交（高开超区间 / 低开太多）：没有持仓，不应记收益
+            exec_record["reason"] = (
+                f"开盘 {bar['open']} 高于区间上沿 {entry_high}，放弃" if bar["open"] > entry_high
+                else f"开盘 {bar['open']} 不在区间 [{entry_low}, {entry_high}]"
+            )
+            execution["orders_missed"].append(exec_record)
+            continue
+
+        # 已成交：以 T+1 开盘价为入场价计算真实收益
+        entry_price = bar["open"]
+        ret_pct = (bar["close"] / entry_price - 1) * 100 if entry_price > 0 else 0
+        exec_record["hit_stop"] = bar["low"] <= stop if stop > 0 else False
+        exec_record["hit_target"] = bar["high"] >= target1 if target1 > 0 else False
+        exec_record["ret_pct"] = round(ret_pct, 2)
         execution["orders_executed"].append(exec_record)
         pnl_items.append(exec_record)
 
     # 5. 更新 paper_tracking 表的实际结果
+    # 必须按 source 区分：规则单和 LLM 单是两套独立决策，不能互相覆盖。
+    # LLM 单的成交判定用 LLM 自己的 entry 区间（规则单用规则的）。
     with store._conn() as conn:
+        # 5a. 规则单：用上面基于规则计划算出的结果
         for item in pnl_items:
             conn.execute(
                 "UPDATE paper_tracking SET exit_price=?, ret_pct=?, "
                 "hit_stop=?, hit_target=?, hold_days=1 "
-                "WHERE date=? AND symbol=?",
+                "WHERE date=? AND source='rule' AND symbol=?",
                 (item["close"], item["ret_pct"],
                  int(item["hit_stop"]), int(item["hit_target"]),
                  review_date, item["symbol"]),
             )
+
+        # 5b. LLM 单：用 LLM 计划里的 entry 区间独立判定
+        if llm_plan:
+            llm_orders = []
+            try:
+                llm_orders = json.loads(llm_plan.get("validated_orders_json") or "[]")
+            except (json.JSONDecodeError, TypeError):
+                pass
+            for o in llm_orders:
+                sym = o.get("symbol", "")
+                bar = actual_map.get(sym)
+                if not bar:
+                    continue
+                lo, hi = float(o.get("entry_low", 0)), float(o.get("entry_high", 0))
+                if not (lo <= bar["open"] <= hi):
+                    continue  # 未成交
+                entry_price = bar["open"]
+                ret_pct = (bar["close"] / entry_price - 1) * 100 if entry_price > 0 else 0
+                conn.execute(
+                    "UPDATE paper_tracking SET exit_price=?, ret_pct=?, "
+                    "hit_stop=?, hit_target=?, hold_days=1 "
+                    "WHERE date=? AND source='llm' AND symbol=?",
+                    (bar["close"], round(ret_pct, 2),
+                     int(bar["low"] <= float(o.get("stop", 0) or 0)),
+                     int(bar["high"] >= float(o.get("target1", 0) or 0)),
+                     review_date, sym),
+                )
         conn.commit()
 
     # 6. 构建盈亏摘要

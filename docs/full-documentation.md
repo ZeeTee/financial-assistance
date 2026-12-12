@@ -615,3 +615,50 @@ records/                          回测记录 + 因子研究
 
 > 本项目仅用于研究与工程实践，**不构成任何投资建议**。
 > 历史回测不代表未来收益。在投入真实资金前，请先纸上跟踪足够长的周期，并自行承担所有风险。
+
+---
+
+## 附录 A：代码审计记录（2026-12-12）
+
+对项目做了一次系统审计，发现并修复了 **9 个 bug**，其中 3 个会直接影响实盘跟踪数据的正确性。
+全部修复均配有回归测试（`tests/test_regressions.py`，7 个用例）。
+
+### A.1 严重（影响数据正确性）
+
+| # | 位置 | 问题 | 影响 | 修复 |
+|---|---|---|---|---|
+| 1 | `daily.py` | 调用 `generate_plan()` 时未传 `positions` | 实盘每日新开仓不扣减已有持仓，可持有 >8 只，超配 | 从 `store.open_recs()` 取未平仓推荐作为持仓传入 |
+| 2 | `evening_review.py` | 计划文件按 `trade_date`(T+1) 命名，复盘按 `as_of`(T) 查找 | **永远找不到计划文件**，复盘静默跳过 | 先试 `next_trading_day(as_of)`，再试 `as_of`，并校验 `as_of` 一致 |
+| 3 | `evening_review.py` | `UPDATE paper_tracking` 的 WHERE 缺 `source` 过滤 | 规则单和 LLM 单互相覆盖，**对比统计失效** | WHERE 增加 `source='rule'` / `source='llm'`，LLM 单独立判定成交 |
+
+### A.2 中等（影响逻辑正确性）
+
+| # | 位置 | 问题 | 修复 |
+|---|---|---|---|
+| 4 | `llm_strategy.py` | 敞口上限用 `max_single × max_positions` = 恒为 120% | 改为使用市场闸门真实值 `max_exposure_pct`；`deep_bear` 时订单清空 |
+| 5 | `llm_strategy.py` | 缩放后产生 0 权重"僵尸订单"未被过滤 | 缩放后二次过滤 `weight < 0.01` |
+| 6 | `evening_review.py` | 收益用 `close / ref_close`（T 日收盘）计算 | 改为 `close / open`（T+1 开盘），与实际可成交价一致 |
+| 7 | `evening_review.py` | 未成交订单（高开超区间）也记录了收益 | 未成交只进 `orders_missed`，不计收益 |
+
+### A.3 轻微（性能 / 语义）
+
+| # | 位置 | 问题 | 修复 |
+|---|---|---|---|
+| 8 | `daily.py` | `feat_engine.compute()` 被调用两次（save 内部一次 + LLM 候选一次） | 只算一次并复用，节省约 10 秒/天 |
+| 9 | `features.py` | 列名 `float_mktcap` 实际存的是成交额，会误导 LLM | 重命名为 `turnover_amt`，已迁移现有表 |
+
+### A.4 审计中确认无误的部分
+
+- 回测引擎：成交模型、T+1、一字板、前向填充估值、期末平仓均正确
+- 无未来函数：`test_no_lookahead.py` 4 个用例覆盖
+- 对账：`verify_backtest.py` 四项检查在三年数据上全部 PASS
+- 涨跌停分板块判定、主板股票池过滤、`sync_through` 午夜陷阱修复均有效
+- 龙虎榜/两融因子研究的统计口径正确（收盘价与开盘价两种口径分别验证）
+
+### A.5 已知但未修复（设计取舍）
+
+| 项 | 说明 | 为何不修 |
+|---|---|---|
+| LLM 在 `--dry-run` 下仍会调用 | 消耗 token | 保留：dry-run 的语义是"不落库"，用户可能想预览 LLM 输出 |
+| `_record_paper_tracking` 用 `entry_low` 作 entry_price | 规则单用 `ref_close`，LLM 单用 `entry_low`，口径略有差异 | 两者都是"计划价"，真正成交价由 `evening_review` 用开盘价覆盖 |
+| 幸存者偏差 | 不含退市股 | 数据源限制，需换数据源才能解决 |

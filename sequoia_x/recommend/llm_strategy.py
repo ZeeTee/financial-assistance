@@ -108,8 +108,11 @@ class LLMStrategyEngine:
         msg = response.choices[0].message
         parsed = self._parse_plan_response(msg.content, response.model, response.usage)
 
-        # Python 校验层：覆盖 LLM 的数值偏差
-        validated_orders = self._validate_orders(parsed.get("orders", []), candidates, settings)
+        # Python 校验层：覆盖 LLM 的数值偏差（用市场闸门的真实仓位上限）
+        exposure_cap = float(market_state.get("max_exposure_pct", 80)) / 100.0
+        validated_orders = self._validate_orders(
+            parsed.get("orders", []), candidates, settings, exposure_cap
+        )
 
         return LLMPlan(
             as_of=parsed.get("as_of", ""),
@@ -262,7 +265,8 @@ class LLMStrategyEngine:
 
     # ── 校验层（核心安全机制）──
 
-    def _validate_orders(self, llm_orders: list[dict], candidates: list[dict], settings) -> list[LLMOrder]:
+    def _validate_orders(self, llm_orders: list[dict], candidates: list[dict], settings,
+                         exposure_cap: float = 0.8) -> list[LLMOrder]:
         """校验 LLM 输出的订单，数值偏差 >5% 则以 Python 计算为准。"""
         cand_map = {c["symbol"]: c for c in candidates}
         validated = []
@@ -318,13 +322,16 @@ class LLMStrategyEngine:
             )
             validated.append(order)
 
-        # 总权重不超过闸门
-        max_exp = getattr(settings, "max_single_weight", 0.15) * getattr(settings, "max_positions", 8)
+        # 总权重不超过市场闸门（deep_bear 时为 0，此时任何订单都应被清空）
+        max_exp = max(0.0, min(exposure_cap, 1.0))
         total = sum(o.weight_pct for o in validated)
         if total > max_exp and total > 0:
             scale = max_exp / total
             for o in validated:
                 o.weight_pct = round(o.weight_pct * scale, 4)
+
+        # 缩放后可能出现 0 权重的"僵尸订单"（例如闸门 0%），必须二次过滤
+        validated = [o for o in validated if o.weight_pct >= 0.01]
 
         return validated
 

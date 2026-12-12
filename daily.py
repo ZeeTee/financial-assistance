@@ -110,14 +110,22 @@ def main() -> int:
     ).prepare()
     log(f"载入 {engine.bars['close'].shape[1]} 只 / {len(engine.dates)} 根 K 线")
 
-    # 计算并保存当日特征（供 LLM 消费）
+    # 计算并保存当日特征（供 LLM 消费）——只算一次，后续复用
     from sequoia_x.recommend.features import FeatureEngine
     feat_engine = FeatureEngine(store, engine, settings)
-    n_feat = feat_engine.save(as_of)
+    feat_df = feat_engine.compute(as_of)
+    n_feat = feat_engine.save(as_of, feat_df)
     log(f"特征表已更新：{n_feat} 只股票")
 
     # ── 规则策略 ──
-    rule_plan = planner.generate_plan(store, engine, as_of, settings)
+    # 取当前未平仓推荐作为已有持仓，避免新开仓时超过 max_positions
+    open_recs = store.open_recs(limit=settings.max_positions)
+    existing_positions = [
+        {"symbol": r["symbol"], "weight": r.get("weight", 0.0)} for r in open_recs
+    ]
+    rule_plan = planner.generate_plan(
+        store, engine, as_of, settings, positions=existing_positions
+    )
     rule_plan["data_ready"] = ok
     rule_plan["data_detail"] = detail
     if not ok:
@@ -145,8 +153,7 @@ def main() -> int:
 
         from sequoia_x.recommend.llm_strategy import LLMStrategyEngine
 
-        # 准备候选池（Top 15 by score）
-        feat_df = feat_engine.compute(as_of)
+        # 准备候选池（Top 15 by score）——复用上面已算好的特征，不重复计算
         top_candidates = feat_df.nlargest(15, "score").to_dict("records")
 
         # 因子统计（简化版，后续可从 paper_tracking 表计算）
@@ -160,7 +167,6 @@ def main() -> int:
         llm_plan_obj = llm_engine.generate_plan(
             top_candidates, market_state, positions, factor_stats, settings
         )
-
         # 保存 LLM 计划到 DB
         if not args.dry_run:
             with store._conn() as conn:
@@ -217,16 +223,21 @@ def main() -> int:
 
 
 def _record_paper_tracking(store, as_of: str, rule_plan: dict, llm_plan) -> None:
-    """记录规则和 LLM 的决策差异，供后续对比。"""
-    import sqlite3
+    """记录规则和 LLM 的决策，供后续对比。
+
+    只记录可执行的买入决策（action=buy）。sell/hold 是持仓管理动作，
+    没有"入场价"语义，混进来会污染规则 vs LLM 的收益对比。
+    """
     rows = []
-    # 规则策略的订单
+    # 规则策略的订单（规则引擎只产生 buy）
     for o in rule_plan.get("orders", []):
         rows.append((as_of, "rule", o["symbol"], "buy", o.get("weight", 0),
                       o.get("ref_close", 0), None, None, None, 0, 0, 0))
-    # LLM 策略的订单
+    # LLM 策略的订单——只取 buy
     for o in llm_plan.orders:
-        rows.append((as_of, "llm", o.symbol, o.action, o.weight_pct,
+        if str(o.action).lower() != "buy":
+            continue
+        rows.append((as_of, "llm", o.symbol, "buy", o.weight_pct,
                       o.entry_low, None, None, None, 0, 0, 0))
     if rows:
         with store._conn() as conn:
