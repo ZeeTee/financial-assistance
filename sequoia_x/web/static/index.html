@@ -62,7 +62,11 @@
     <h1>Sequoia-X · A 股持股推荐看板</h1>
     <div class="sub">沪深主板 · 本地数据 · 仅供研究，不构成投资建议</div>
   </div>
-  <select id="runSelect" title="选择回测运行"></select>
+  <div style="display:flex;gap:10px;align-items:center">
+    <a href="db" title="浏览 SQLite 全部数据"
+       style="font-size:13px;color:var(--dim);text-decoration:none;border:1px solid var(--line);padding:5px 10px;border-radius:7px">🗄️ 数据浏览器</a>
+    <select id="runSelect" title="选择回测运行"></select>
+  </div>
 </header>
 
 <nav>

@@ -416,6 +416,31 @@ evening_review.py
 | 🤖 LLM 策略 | 规则vsLLM对比、LLM策略详情（含校验标记）、复盘记录 |
 | 参数与假设 | 成本、滑点、成交规则、偏差声明 |
 
+### 8.4 SQLite 数据浏览器
+
+只读浏览本地库，页面 `/db`（API 前缀 `/api/db`），工具箱入口 `/tools/sqlite-browser/`。
+
+| 端点 | 说明 |
+|---|---|
+| `GET /api/db/info` | 库路径、大小、日志模式、表数量、是否需要 token |
+| `GET /api/db/tables` | 表名 + 行数 + 列数（行数 120s 缓存，启动时后台预热） |
+| `GET /api/db/schema?table=` | 列定义、索引、建表 DDL |
+| `GET /api/db/rows?table=&limit=&offset=&order=&desc=&q=` | 分页；`q` 对全部文本列 LIKE |
+| `POST /api/db/query` | SQL 控制台（单条 SELECT/WITH/EXPLAIN） |
+| `GET /api/db/export.csv?table=` | 整表导出 CSV（≤5 万行） |
+
+**安全边界**：
+
+- 连接用 `file:...?mode=ro` + `PRAGMA query_only=ON`，物理不可写
+- 表名必须命中 `sqlite_master` 白名单（`sqlite_*` 内部表不可见），列名双引号转义
+- SQL 控制台只允许单条 `SELECT`/`WITH`/`EXPLAIN`，拦截 `;` 多语句与 attach/pragma/写操作关键字
+- 所有查询装 `progress_handler` 超时（普通查询 10s、导出 30s、计数 1.5s），结果上限 500 行
+- 可选口令：设置环境变量 `DB_EXPLORER_TOKEN` 后，所有 API 需带 `?token=` 或 `X-DB-Token`
+
+**性能**：`stock_daily` 1250 万行不用 `COUNT(*)` 全表扫——计数走索引（约 0.1s）并缓存；
+启动时后台线程预热全部表计数，首个请求从 13s 降到 20ms 量级。首次打开大表分页用 `LIMIT/OFFSET`，
+`OFFSET` 很深时会变慢，属预期（可改用 `WHERE id > ?` 游标分页，当前未做）。
+
 ### 8.4 工具箱集成
 
 通过反向代理挂载到自建工具箱：
@@ -593,6 +618,8 @@ sequoia_x/
     app.py                        FastAPI（14端点）
     queries.py                    SQL→JSON
     static/index.html             看板（7 tab）
+    static/db.html                SQLite 数据浏览器页面
+    dbexplorer.py                 数据浏览器只读 API
     static/echarts.min.js         图表库
 deploy/
   nightly.service/timer           systemd 定时任务

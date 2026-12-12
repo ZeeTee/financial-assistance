@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -17,11 +19,21 @@ from fastapi.staticfiles import StaticFiles
 
 from sequoia_x.core.config import get_settings
 from sequoia_x.web import queries
+from sequoia_x.web.dbexplorer import router as db_router, warmup
 
 WEB_DIR = Path(__file__).parent
 STATIC_DIR = WEB_DIR / "static"
 
-app = FastAPI(title="Sequoia-X 看板", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """启动时后台预热各表行数，首个 /api/db/tables 请求不必等十几秒。"""
+    threading.Thread(target=warmup, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Sequoia-X 看板", docs_url=None, redoc_url=None, lifespan=lifespan)
+app.include_router(db_router)
+
 
 
 def _db() -> str:
@@ -83,6 +95,12 @@ def api_live() -> JSONResponse:
 @app.get("/api/stats")
 def api_stats() -> JSONResponse:
     return JSONResponse(queries.stats(_db()))
+
+
+@app.get("/db")
+def db_explorer() -> FileResponse:
+    """SQLite 数据浏览器页面。"""
+    return FileResponse(str(STATIC_DIR / "db.html"))
 
 
 @app.get("/api/health")
