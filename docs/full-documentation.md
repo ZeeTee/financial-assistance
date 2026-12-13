@@ -292,6 +292,35 @@ target2   = close + 3 × (close - stop)   # 3R
 
 详见 [strategy-v2.md](strategy-v2.md)。
 
+### 5.4 持仓审查（持有/减仓/清仓）
+
+每日晨间策略生成后，系统自动审查所有未平仓持仓：
+
+```
+planner.review_positions()
+  ├─ 重新计算当前信号命中（买入理由是否仍成立）
+  ├─ 计算持仓盈亏、距止损/目标距离
+  └─ 规则判定 action: hold / reduce / close
+        ↓
+llm_strategy.generate_hold_review()
+  ├─ LLM 综合市场 regime + 个股状态给出独立判断
+  ├─ 可能升级/降级规则判定（如 bear 市盈利票也建议减仓）
+  └─ 输出 confidence(high/medium/low) + 理由
+        ↓
+飞书推送橙色卡片「📋 持仓审查」
+```
+
+**规则判定逻辑**：
+
+| 条件 | Action | 说明 |
+|---|---|---|
+| 所有原始信号丢失 | close | 买入理由完全不成立 |
+| 亏损>5% + 信号减弱 | reduce | 止损前的主动风控 |
+| 距止损<3% | hold (预警) | 接近机械止损线 |
+| 盈利 + 信号仍在 | hold | 趋势延续 |
+
+**LLM 增强**：在规则判定基础上，结合市场环境做二次判断。例如 bear regime 下即使盈利也可能建议减仓锁利。
+
 ---
 
 ## 6. 回测引擎

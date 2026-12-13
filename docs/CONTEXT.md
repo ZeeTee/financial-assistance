@@ -76,6 +76,7 @@
        │    ④ 规则策略 generate_plan(positions=未平仓) → plan.json + rec 台账
        │    ⑤ LLM 策略 → llm_plan 表（失败则自动降级）
        │    ⑥ paper_tracking 记录 buy 决策（rule / llm 两套）
+       │    ⑦ 持仓审查（hold/reduce/close）→ LLM 增强 → 飞书推送
        │    ⑦ 台账结算 5/10/20 日  → 飞书推送
        │
        ├─ evening_review.py（复盘上一交易日）
@@ -102,6 +103,7 @@
 | `recommend/regime.py` | 市场闸门 + 宽度 | 空仓时宽度不加分 |
 | `recommend/sizing.py` | 止损/目标/仓位 | 单票≤15%，<5% 丢弃 |
 | `recommend/planner.py` | `generate_plan()` | **回测/实盘唯一入口** |
+| `recommend/planner.py` | `review_positions()` | 持仓审查（hold/reduce/close） |
 | `recommend/llm_strategy.py` | LLM 生成 + 校验 + 复盘 | 数值以 Python 为准 |
 | `backtest/*` | 模拟器与自检 | T+1、一字板、停牌前向填充 |
 | `web/*` | 看板与 API | 14 端点、7 tab |

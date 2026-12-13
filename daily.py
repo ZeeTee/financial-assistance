@@ -215,6 +215,47 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     log(f"LLM 推送失败（不影响策略）：{exc}")
 
+            # ── 持仓审查：对每只未平仓持仓给出持有/减仓/清仓建议 ──
+            try:
+                from sequoia_x.recommend.planner import review_positions
+                open_recs_raw = store.open_recs(limit=settings.max_positions)
+                if open_recs_raw:
+                    log(f"审查 {len(open_recs_raw)} 只持仓...")
+                    pos_reviews = review_positions(store, engine, as_of, open_recs_raw, settings)
+
+                    # LLM 增强持仓审查
+                    llm_hold_review = None
+                    try:
+                        llm_hold_review = llm_engine.generate_hold_review(
+                            pos_reviews, rule_plan.get("market", {})
+                        )
+                        log(f"持仓审查完成：{llm_hold_review.model_used}，{llm_hold_review.tokens_used} tokens")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"LLM 持仓审查失败（使用规则判定）：{exc}")
+
+                    # 推送持仓审查到飞书
+                    if not args.no_push:
+                        try:
+                            reviews_to_push = (
+                                llm_hold_review.reviews if llm_hold_review else pos_reviews
+                            )
+                            summary = (
+                                llm_hold_review.summary if llm_hold_review
+                                else "{} 只持仓已审查".format(len(pos_reviews))
+                            )
+                            FeishuNotifier(settings).send_hold_review(
+                                reviews=reviews_to_push,
+                                summary=summary,
+                                trade_date=trade_date,
+                            )
+                            log(f"持仓审查已推送：{len(reviews_to_push)} 只")
+                        except Exception as exc:  # noqa: BLE001
+                            log(f"持仓审查推送失败：{exc}")
+                else:
+                    log("无持仓，跳过审查")
+            except Exception as exc:  # noqa: BLE001
+                log(f"持仓审查异常（不影响策略）：{exc}")
+
     except Exception as exc:  # noqa: BLE001
         log(f"LLM 策略生成失败（不影响规则策略）：{exc}")
 

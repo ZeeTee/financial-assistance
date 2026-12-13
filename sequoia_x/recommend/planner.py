@@ -161,3 +161,130 @@ def generate_plan(
         "cash_target_pct": round(max(0.0, 1.0 - sum(o.weight for o in orders)) * 100, 1),
         "watchlist": watch,
     }
+
+
+def review_positions(
+    store,
+    engine,
+    as_of: str,
+    open_recs: list[dict],
+    settings,
+) -> list[dict]:
+    """审查每只未平仓持仓，给出持有/减仓/清仓建议。
+
+    对每只 open 状态的持仓：
+    1. 重新计算当前信号命中（买入理由是否仍成立）
+    2. 计算持仓盈亏、距止损/目标距离
+    3. 输出结构化审查结果供 LLM 和规则引擎使用
+
+    Returns:
+        每只持仓的审查字典，含 action(hold/reduce/close) + reason
+    """
+    if not open_recs:
+        return []
+
+    snap = engine.snapshot(as_of)
+    if snap.frame.empty:
+        return []
+
+    frame = snap.frame
+    reviews = []
+
+    for rec in open_recs:
+        sym = rec["symbol"]
+        if sym not in frame.index:
+            reviews.append({
+                "symbol": sym, "name": rec.get("name", ""),
+                "action": "hold", "reason": "当日无行情数据（停牌？），维持持有",
+                "current_score": None, "original_score": rec.get("score"),
+                "pnl_pct": None, "dist_stop_pct": None, "dist_target_pct": None,
+                "signals_still_hit": [], "signals_lost": [],
+                "days_held": None,
+            })
+            continue
+
+        row = frame.loc[sym]
+        current_close = float(row.get("close", 0))
+        ref_close = float(rec.get("ref_close", 0))
+        stop = float(rec.get("stop", 0))
+        target1 = float(rec.get("target1", 0))
+        original_strategies = set(str(rec.get("strategies", "")).split(",")) if rec.get("strategies") else set()
+
+        # 持仓盈亏
+        pnl_pct = round((current_close / ref_close - 1) * 100, 2) if ref_close > 0 else None
+
+        # 距止损/目标的距离（%）
+        dist_stop_pct = round((current_close / stop - 1) * 100, 2) if stop > 0 else None
+        dist_target_pct = round((target1 / current_close - 1) * 100, 2) if current_close > 0 and target1 > 0 else None
+
+        # 当前信号命中情况
+        hit_cols = [c for c in frame.columns if c.startswith("hit_")]
+        current_hits = {c[4:] for c in hit_cols if bool(row.get(c, False))}
+        signals_still_hit = sorted(original_strategies & current_hits)
+        signals_lost = sorted(original_strategies - current_hits)
+
+        # 当前分数
+        current_score = float(row.get("score", 0)) if "score" in row.index else None
+
+        # 持有天数（从 trade_date 到 as_of）
+        days_held = None
+        try:
+            from datetime import date as _date
+            td = _date.fromisoformat(rec.get("trade_date", ""))
+            ao = _date.fromisoformat(as_of)
+            # 简单日历日差（交易日更准确但需要查表，先用日历日近似）
+            days_held = (ao - td).days
+        except Exception:
+            pass
+
+        # ── 规则判定 action ──
+        action = "hold"
+        reasons = []
+
+        # 1. 所有原始信号都丢失 → 建议清仓
+        if original_strategies and not signals_still_hit:
+            action = "close"
+            reasons.append("买入理由全部失效（原信号: {}）".format(", ".join(original_strategies)))
+
+        # 2. 亏损超过 5% 且信号部分丢失 → 建议减仓
+        elif pnl_pct is not None and pnl_pct < -5 and signals_lost:
+            action = "reduce"
+            reasons.append("亏损 {:.1f}% + 信号减弱（丢失: {}）".format(pnl_pct, ", ".join(signals_lost)))
+
+        # 3. 接近止损（<3%）→ 预警
+        elif dist_stop_pct is not None and dist_stop_pct < 3:
+            action = "hold"
+            reasons.append("距止损仅 {:.1f}%，注意风控".format(dist_stop_pct))
+
+        # 4. 盈利且信号仍在 → 继续持有
+        elif pnl_pct is not None and pnl_pct > 0 and signals_still_hit:
+            action = "hold"
+            reasons.append("盈利 {:.1f}%，买入理由仍成立".format(pnl_pct))
+
+        # 5. 默认
+        else:
+            if signals_lost:
+                reasons.append("部分信号丢失（{}），但仍有支撑".format(", ".join(signals_lost)))
+            else:
+                reasons.append("信号状态正常")
+
+        reviews.append({
+            "symbol": sym,
+            "name": rec.get("name", ""),
+            "action": action,
+            "reason": "；".join(reasons),
+            "current_score": round(current_score, 2) if current_score is not None else None,
+            "original_score": rec.get("score"),
+            "pnl_pct": pnl_pct,
+            "dist_stop_pct": dist_stop_pct,
+            "dist_target_pct": dist_target_pct,
+            "signals_still_hit": signals_still_hit,
+            "signals_lost": signals_lost,
+            "days_held": days_held,
+            "weight": rec.get("weight"),
+            "stop": stop,
+            "target1": target1,
+            "current_close": current_close,
+        })
+
+    return reviews

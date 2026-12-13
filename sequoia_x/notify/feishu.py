@@ -198,3 +198,59 @@ class FeishuNotifier:
                 logger.info("飞书LLM推送成功，{} 只标的".format(len(orders)))
         except requests.RequestException as exc:
             logger.error("飞书LLM推送异常：{}".format(exc))
+
+    def send_hold_review(self, reviews, summary, trade_date):
+        """推送持仓审查卡片到飞书。"""
+        url = self.settings.get_webhook_url("recommend")
+        if not reviews:
+            return
+
+        lines = []
+        for r in reviews:
+            sym = r.get("symbol", "")
+            name = r.get("name", sym)
+            action = r.get("llm_action", r.get("action", "hold"))
+            pnl = r.get("pnl_pct")
+            reason = r.get("llm_reason") or r.get("reason", "")
+            xq = self._to_xueqiu_code(sym)
+            link = "https://xueqiu.com/S/" + xq
+
+            icon = {"close": "\U0001f534", "reduce": "\U0001f7e1", "hold": "\U0001f7e2"}.get(action, "\u26aa")
+            action_cn = {"close": "清仓", "reduce": "减仓", "hold": "持有"}.get(action, action)
+            pnl_str = "{:+.1f}%".format(pnl) if pnl is not None else "N/A"
+
+            line = "{} **[{}]({})** {} | {}\n{}".format(
+                icon, name, link, action_cn, pnl_str, reason)
+            lines.append(line)
+
+        content = "\n\n".join(lines)
+
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "title": {"tag": "plain_text",
+                              "content": "\U0001f4cb \u6301\u4ed3\u5ba1\u67e5 | {}".format(trade_date)},
+                    "template": "orange",
+                },
+                "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md",
+                     "content": "**\U0001f4ca \u6574\u4f53\u8bc4\u4f30**\n{}".format(summary or "\u65e0")}},
+                    {"tag": "hr"},
+                    {"tag": "div", "text": {"tag": "lark_md",
+                     "content": content}},
+                ],
+            },
+        }
+
+        try:
+            resp = requests.post(url, data=json.dumps(payload),
+                                 headers={"Content-Type": "application/json"}, timeout=10)
+            resp_json = resp.json()
+            if resp.status_code != 200 or resp_json.get("code") != 0:
+                logger.error("\u98de\u4e66\u6301\u4ed3\u5ba1\u67e5\u63a8\u9001\u5931\u8d25 HTTP={} resp={}".format(resp.status_code, resp.text))
+            else:
+                logger.info("\u98de\u4e66\u6301\u4ed3\u5ba1\u67e5\u63a8\u9001\u6210\u529f\uff0c{} \u53ea\u6301\u4ed3".format(len(reviews)))
+        except requests.RequestException as exc:
+            logger.error("\u98de\u4e66\u6301\u4ed3\u5ba1\u67e5\u63a8\u9001\u5f02\u5e38\uff1a{}".format(exc))
+

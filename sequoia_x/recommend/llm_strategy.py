@@ -67,6 +67,16 @@ class LLMReview:
     created_at: str
 
 
+@dataclass
+class LLMHoldReview:
+    """持仓审查结果。"""
+    reviews: list[dict]  # 每只持仓的 LLM 增强审查
+    summary: str         # 整体持仓评估
+    model_used: str
+    tokens_used: int
+    created_at: str
+
+
 class LLMStrategyEngine:
     """LLM 策略引擎：生成 + 校验 + 复盘。"""
 
@@ -148,6 +158,83 @@ class LLMStrategyEngine:
             tokens_used=(response.usage.total_tokens if response.usage else 0),
             created_at=datetime.now().isoformat(timespec="seconds"),
         )
+
+    # ── 持仓审查 ──
+
+    def generate_hold_review(self, position_reviews: list[dict], market_state: dict) -> LLMHoldReview:
+        """对每只持仓进行 LLM 增强审查，给出持有/减仓/清仓建议。"""
+        if not position_reviews:
+            return LLMHoldReview(
+                reviews=[], summary="无持仓", model_used=self.model,
+                tokens_used=0, created_at=datetime.now().isoformat(timespec="seconds"),
+            )
+
+        prompt = self._build_hold_prompt(position_reviews, market_state)
+        response = self._call_llm(prompt)
+        msg = response.choices[0].message
+        raw = msg.content or ""
+
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            # Try extracting JSON block
+            import re
+            m = re.search(r"```json\s*(.*?)\s*```", raw, re.DOTALL)
+            if m:
+                try:
+                    parsed = json.loads(m.group(1))
+                except json.JSONDecodeError:
+                    parsed = {}
+            else:
+                parsed = {}
+
+        llm_reviews = parsed.get("reviews", [])
+        # Merge LLM analysis into rule-based reviews
+        merged = []
+        llm_map = {r.get("symbol"): r for r in llm_reviews}
+        for pr in position_reviews:
+            sym = pr["symbol"]
+            llm_r = llm_map.get(sym, {})
+            merged.append({
+                **pr,
+                "llm_action": llm_r.get("action", pr["action"]),
+                "llm_reason": llm_r.get("reason", ""),
+                "llm_confidence": llm_r.get("confidence", "medium"),
+            })
+
+        return LLMHoldReview(
+            reviews=merged,
+            summary=parsed.get("summary", ""),
+            model_used=response.model or self.model,
+            tokens_used=(response.usage.total_tokens if response.usage else 0),
+            created_at=datetime.now().isoformat(timespec="seconds"),
+        )
+
+    def _build_hold_prompt(self, reviews: list[dict], market_state: dict) -> str:
+        regime = market_state.get("regime", "unknown")
+        max_exp = market_state.get("max_exposure_pct", 80)
+        reviews_json = json.dumps(reviews, ensure_ascii=False, default=str)
+        return f"""## 持仓审查请求
+
+当前市场: {regime}，仓位上限 {max_exp}%
+
+## 持仓详情（规则引擎已做初步判定）
+{reviews_json}
+
+## 你的任务
+对每只持仓给出独立判断：
+1. action: hold（继续持有）/ reduce（减半仓）/ close（清仓）
+2. reason: 50字以内的理由，引用具体数据
+3. confidence: high / medium / low
+
+注意：
+- 如果买入信号全部失效且亏损，倾向于 close
+- 如果盈利且信号仍在，倾向于 hold
+- 如果接近止损线，提醒风险但不必恐慌卖出
+- 考虑市场整体环境（regime）对个股的影响
+
+输出 JSON 格式：
+{{"reviews": [{{"symbol": "...", "action": "hold|reduce|close", "reason": "...", "confidence": "high|medium|low"}}], "summary": "整体持仓评估一句话"}}"""
 
     # ── LLM 调用 ──
 

@@ -185,6 +185,16 @@ def main() -> int:
                 )
         conn.commit()
 
+    # 5.5 持仓审查（规则 + LLM）
+    try:
+        from sequoia_x.recommend.planner import review_positions
+        open_recs_raw = store.open_recs(limit=20)
+        if open_recs_raw:
+            pos_reviews = review_positions(store, store, review_date, open_recs_raw, settings)
+            execution["position_reviews"] = pos_reviews
+    except Exception as exc:  # noqa: BLE001
+        print(f"[review] 持仓审查跳过：{exc}")
+
     # 6. 构建盈亏摘要
     pnl_summary = {
         "total_orders": len(pnl_items),
