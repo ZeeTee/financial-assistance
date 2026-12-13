@@ -3,6 +3,8 @@
 输出供 LLM 消费的每只股票每日特征向量，所有数值由 Python 确定性计算，
 LLM 只读不写。
 
+信号列从注册表动态发现，新增信号无需修改此文件。
+
 用法：
     from sequoia_x.recommend.features import FeatureEngine
     fe = FeatureEngine(store, signals_engine)
@@ -21,9 +23,44 @@ import pandas as pd
 from sequoia_x.core.config import Settings
 from sequoia_x.recommend.regime import market_state as compute_market_state
 from sequoia_x.recommend.scoring import parse_strategies, score_frame
+from sequoia_x.recommend.signal_base import SIGNAL_REGISTRY, _ensure_registered
 from sequoia_x.recommend.store import Store
 
-FEATURES_SCHEMA = """
+# ── 固定列（非信号）──
+_BASE_COLS = [
+    "close", "pct1d", "pct5", "pct20",
+    "atr14", "ma5", "ma20", "ma60",
+    "vol_ratio", "dist_high60", "rps",
+    "ind_rank", "within_rank",
+]
+_TAIL_COLS = [
+    "n_hits", "score",
+    "fin_bal_chg5", "lhb_net_ratio",
+    "market_regime", "market_breadth_up_ratio", "csi300_ma20_pos",
+    "name", "industry", "turnover_amt",
+]
+
+# 旧列名 → 新列名映射（兼容历史数据）
+_RENAME_MAP = {
+    "atr14": "atr14_pct",
+    "hit_high_tight_flag": "hit_htf",
+    "hit_limit_up_shakeout": "hit_shakeout",
+    "hit_uptrend_limit_down": "hit_uptrend_ld",
+    "hit_industry_momentum": "hit_industry",
+    "hit_breakout_60": "hit_breakout60",
+}
+
+
+def _signal_hit_columns() -> list[str]:
+    """从注册表动态生成 hit_* 列名列表。"""
+    _ensure_registered()
+    return sorted(f"hit_{name}" for name in SIGNAL_REGISTRY)
+
+
+def _build_schema() -> str:
+    """动态生成 features 表的 CREATE TABLE 语句。"""
+    hit_defs = ", ".join(f"{col} INTEGER" for col in _signal_hit_columns())
+    return f"""
 CREATE TABLE IF NOT EXISTS features (
     date TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -31,9 +68,7 @@ CREATE TABLE IF NOT EXISTS features (
     atr14_pct REAL, ma5 REAL, ma20 REAL, ma60 REAL,
     vol_ratio REAL, dist_high60 REAL, rps REAL,
     ind_rank REAL, within_rank REAL,
-    hit_turtle INTEGER, hit_ma_volume INTEGER, hit_rps INTEGER,
-    hit_htf INTEGER, hit_shakeout INTEGER, hit_uptrend_ld INTEGER,
-    hit_industry INTEGER, hit_breakout60 INTEGER,
+    {hit_defs},
     n_hits INTEGER, score REAL,
     fin_bal_chg5 REAL, lhb_net_ratio REAL,
     market_regime TEXT, market_breadth_up_ratio REAL, csi300_ma20_pos TEXT,
@@ -41,6 +76,10 @@ CREATE TABLE IF NOT EXISTS features (
     PRIMARY KEY (date, symbol)
 );
 """
+
+
+# 保留常量供外部引用
+FEATURES_SCHEMA = _build_schema()
 
 
 class FeatureEngine:
@@ -52,6 +91,16 @@ class FeatureEngine:
         self.settings = settings or Settings()
         with store._conn() as conn:
             conn.executescript(FEATURES_SCHEMA)
+            # 动态补齐缺失的 hit_* 列（已有表可能缺新信号列）
+            self._migrate_hit_columns(conn)
+
+    def _migrate_hit_columns(self, conn: sqlite3.Connection) -> None:
+        """为已有 features 表补齐新信号的列。"""
+        existing = {r[1] for r in conn.execute("PRAGMA table_info(features)").fetchall()}
+        for col in _signal_hit_columns():
+            if col not in existing:
+                conn.execute(f"ALTER TABLE features ADD COLUMN {col} INTEGER DEFAULT 0")
+        conn.commit()
 
     def compute(self, as_of: str) -> pd.DataFrame:
         """计算 as_of 日的全市场特征向量。"""
@@ -91,40 +140,19 @@ class FeatureEngine:
         frame["name"] = meta["name"].reindex(frame.index).fillna("")
         frame["industry"] = meta["industry"].reindex(frame.index).fillna("未知")
 
-        # 注意：这里是"成交额"（turnover），不是流通市值。
-        # 真实流通市值需要流通股本，当前数据源没有稳定字段，
-        # 与其给 LLM 一个名字错误的值，不如如实叫成交额。
+        # 成交额（不是流通市值）
         frame["turnover_amt"] = frame["turnover"]
 
-        # 6. 整理输出列
-        out_cols = [
-            "close", "pct1d", "pct5", "pct20",
-            "atr14", "ma5", "ma20", "ma60",
-            "vol_ratio", "dist_high60", "rps",
-            "ind_rank", "within_rank",
-            "hit_turtle", "hit_ma_volume", "hit_rps",
-            "hit_high_tight_flag", "hit_limit_up_shakeout", "hit_uptrend_limit_down",
-            "hit_industry_momentum", "hit_breakout_60",
-            "n_hits", "score",
-            "fin_bal_chg5", "lhb_net_ratio",
-            "market_regime", "market_breadth_up_ratio", "csi300_ma20_pos",
-            "name", "industry", "turnover_amt",
-        ]
-        # 重命名 hit 列以匹配 schema
-        rename_map = {
-            "atr14": "atr14_pct",
-            "hit_high_tight_flag": "hit_htf",
-            "hit_limit_up_shakeout": "hit_shakeout",
-            "hit_uptrend_limit_down": "hit_uptrend_ld",
-            "hit_industry_momentum": "hit_industry",
-            "hit_breakout_60": "hit_breakout60",
-        }
         # vol_ratio = volume / vol_ma20
         frame["vol_ratio"] = frame["volume"] / frame["vol_ma20"].replace(0, np.nan)
 
+        # 6. 动态组装输出列：基础列 + 所有 hit_* + 尾部列
+        hit_cols = _signal_hit_columns()
+        out_cols = _BASE_COLS + hit_cols + _TAIL_COLS
+
         available = [c for c in out_cols if c in frame.columns]
         result = frame[available].copy()
-        result = result.rename(columns=rename_map)
+        result = result.rename(columns=_RENAME_MAP)
         result.index.name = "symbol"
         result["date"] = as_of
         return result.reset_index()
@@ -136,19 +164,11 @@ class FeatureEngine:
         if df.empty:
             return 0
 
-        cols = [
-            "date", "symbol", "close", "pct1d", "pct5", "pct20",
-            "atr14_pct", "ma5", "ma20", "ma60",
-            "vol_ratio", "dist_high60", "rps",
-            "ind_rank", "within_rank",
-            "hit_turtle", "hit_ma_volume", "hit_rps",
-            "hit_htf", "hit_shakeout", "hit_uptrend_ld",
-            "hit_industry", "hit_breakout60",
-            "n_hits", "score",
-            "fin_bal_chg5", "lhb_net_ratio",
-            "market_regime", "market_breadth_up_ratio", "csi300_ma20_pos",
-            "name", "industry", "turnover_amt",
-        ]
+        # 动态列：date + symbol + 基础列(重命名后) + hit_* + 尾部列
+        renamed_base = [_RENAME_MAP.get(c, c) for c in _BASE_COLS]
+        hit_cols = [c for c in _signal_hit_columns() if c in df.columns]
+        cols = ["date", "symbol"] + renamed_base + hit_cols + _TAIL_COLS
+
         available = [c for c in cols if c in df.columns]
         placeholders = ",".join(["?"] * len(available))
         col_names = ",".join(available)
