@@ -138,3 +138,63 @@ class FeishuNotifier:
 
         except requests.RequestException as exc:
             logger.error(f"飞书推送请求异常 [{webhook_key}]：{exc}")
+
+
+    def send_llm_plan(self, orders, market_comment, risk_warning, model_used, trade_date):
+        """推送 LLM 增强策略卡片到飞书。"""
+        url = self.settings.get_webhook_url("recommend")
+
+        order_lines = []
+        for o in orders:
+            sym = o.get("symbol", "")
+            name = o.get("name", sym)
+            weight = o.get("weight_pct", 0)
+            thesis = o.get("thesis", "")
+            risks = o.get("risks", [])
+            xq = self._to_xueqiu_code(sym)
+            pct_str = "{:.1f}%".format(weight * 100)
+            link = "https://xueqiu.com/S/" + xq
+            line = "**[{}]({})** ({})\n{}".format(name, link, pct_str, thesis)
+            if risks:
+                line += "\n⚠️ " + "；".join(risks[:2])
+            order_lines.append(line)
+
+        orders_text = "\n\n".join(order_lines) if order_lines else "（LLM 未生成买入订单）"
+
+        elements = [
+            {"tag": "div", "text": {"tag": "lark_md",
+             "content": "**执行日：** {}\n**模型：** {}".format(trade_date, model_used)}},
+            {"tag": "hr"},
+            {"tag": "div", "text": {"tag": "lark_md",
+             "content": "**📊 市场判断**\n{}".format(market_comment or "无")}},
+            {"tag": "hr"},
+            {"tag": "div", "text": {"tag": "lark_md",
+             "content": "**🎯 买入建议（{} 只）**\n{}".format(len(orders), orders_text)}},
+        ]
+        if risk_warning:
+            elements.append({"tag": "hr"})
+            elements.append({"tag": "div", "text": {"tag": "lark_md",
+                "content": "**🔴 风险警告**\n{}".format(risk_warning)}})
+
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "title": {"tag": "plain_text",
+                              "content": "🤖 LLM 增强策略 | {}".format(trade_date)},
+                    "template": "purple",
+                },
+                "elements": elements,
+            },
+        }
+
+        try:
+            resp = requests.post(url, data=json.dumps(payload),
+                                 headers={"Content-Type": "application/json"}, timeout=10)
+            resp_json = resp.json()
+            if resp.status_code != 200 or resp_json.get("code") != 0:
+                logger.error("飞书LLM推送失败 HTTP={} resp={}".format(resp.status_code, resp.text))
+            else:
+                logger.info("飞书LLM推送成功，{} 只标的".format(len(orders)))
+        except requests.RequestException as exc:
+            logger.error("飞书LLM推送异常：{}".format(exc))

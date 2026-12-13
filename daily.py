@@ -193,6 +193,28 @@ def main() -> int:
             # 纸上跟踪：记录规则 vs LLM 的决策差异
             _record_paper_tracking(store, as_of, rule_plan, llm_plan_obj)
 
+            # 推送 LLM 策略到飞书
+            if not args.no_push:
+                try:
+                    from sequoia_x.notify.feishu import FeishuNotifier
+                    llm_orders = [
+                        {"symbol": o.symbol, "name": o.name,
+                         "weight_pct": o.weight_pct, "thesis": o.thesis,
+                         "risks": o.risks}
+                        for o in llm_plan_obj.orders
+                        if str(o.action).lower() == "buy"
+                    ]
+                    FeishuNotifier(settings).send_llm_plan(
+                        orders=llm_orders,
+                        market_comment=llm_plan_obj.market_comment or "",
+                        risk_warning=llm_plan_obj.risk_warning or "",
+                        model_used=llm_plan_obj.model_used,
+                        trade_date=trade_date,
+                    )
+                    log(f"LLM 策略已推送：{len(llm_orders)} 只标的")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"LLM 推送失败（不影响策略）：{exc}")
+
     except Exception as exc:  # noqa: BLE001
         log(f"LLM 策略生成失败（不影响规则策略）：{exc}")
 
