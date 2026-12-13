@@ -25,7 +25,7 @@ HORIZON_BY_STRATEGY = {
 DEFAULT_HORIZON = 10
 
 MIN_STOP_PCT = 0.04
-MAX_STOP_PCT = 0.08
+MAX_STOP_PCT = 0.15
 ENTRY_LOW_FACTOR = 0.985
 ENTRY_HIGH_FACTOR = 1.02
 
@@ -52,12 +52,12 @@ class Order:
         return asdict(self)
 
 
-def stop_distance_pct(atr14: float, close: float) -> float:
+def stop_distance_pct(atr14: float, close: float, max_stop: float = MAX_STOP_PCT) -> float:
     """ATR 止损比例，夹在 [4%, 8%]。"""
     if not close or close <= 0 or pd.isna(atr14):
         return MAX_STOP_PCT
     raw = 2.0 * float(atr14) / float(close)
-    return float(min(max(raw, MIN_STOP_PCT), MAX_STOP_PCT))
+    return float(min(max(raw, MIN_STOP_PCT), max_stop))
 
 
 def horizon_for(strategies: list[str]) -> int:

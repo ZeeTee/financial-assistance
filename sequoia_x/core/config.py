@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     risk_per_trade: float = 0.005
     # 单票 / 单行业权重上限
     max_single_weight: float = 0.15
+    max_stop_pct: float = 0.15  # 止损上限（ATR动态计算，此为上限）
     max_industry_weight: float = 0.35
     # 最多同时持仓数
     max_positions: int = 8

@@ -67,7 +67,7 @@ def test_select_respects_min_score_and_top():
 
 def test_stop_distance_clamped():
     assert sizing.stop_distance_pct(0.05, 10.0) == pytest.approx(0.04)   # 太窄 → 下限 4%
-    assert sizing.stop_distance_pct(1.0, 10.0) == pytest.approx(0.08)    # 太宽 → 上限 8%
+    assert sizing.stop_distance_pct(1.0, 10.0) == pytest.approx(0.15)    # 太宽 → 上限 15%
     assert sizing.stop_distance_pct(0.30, 10.0) == pytest.approx(0.06)   # 2*ATR/close = 6%
 
 
