@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""晚间复盘：对比当日计划 vs 实际行情，LLM 归因分析。
+"""复盘：对比已执行的计划 vs 实际行情，写回收益，并（可选）做 LLM 归因。
 
 用法：
-    .venv/bin/python scripts/evening_review.py                    # 复盘最近交易日
-    .venv/bin/python scripts/evening_review.py --date 2026-12-08  # 指定日期
+    .venv/bin/python scripts/evening_review.py                            # 01:00 夜间：复盘上一交易日 + LLM
+    .venv/bin/python scripts/evening_review.py --exec-date 2026-12-15 --no-llm  # 15:30 收盘：只算数值
+    .venv/bin/python scripts/evening_review.py --date 2026-12-08          # 按信号日手动补跑
+
+数值部分（成交判定、paper_tracking、daily_pnl）是幂等的，可以一天跑多次；
+LLM 归因只在夜间批次做一次，避免重复花 token。
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -49,34 +53,48 @@ def default_review_date(store, today: date) -> str | None:
     return store.prev_trading_day(last_done)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="晚间复盘")
-    ap.add_argument("--date", default=None, help="复盘信号日 as_of（默认：上一交易日所执行计划的信号日）")
-    args = ap.parse_args()
+def run_review(
+    store: Store,
+    exec_date: str | None = None,
+    review_date: str | None = None,
+    no_llm: bool = False,
+) -> dict:
+    """复盘一份已执行的计划，并把结果写回数据库。
 
-    settings = get_settings()
-    store = Store(settings.db_path, boards_cfg=settings.boards)
+    三种定位方式（优先级从高到低）：
+    - ``exec_date``：按执行日找计划（15:30 收盘结算用：就是今天）；
+    - ``review_date``：按信号日 as_of 找计划（手动补跑用）；
+    - 都不给：按「最近已收盘交易日」找（01:00 夜间批次用）。
 
-    if args.date:
-        review_date = args.date
-        last_done = None
+    ``no_llm=True`` 时只做数值部分（成交判定、收益写回、每日盈亏），不调用 LLM；
+    LLM 归因留给 01:00 那一批，避免同一天重复花 token。
+
+    Returns:
+        复盘摘要；没有可复盘的计划时返回 ``{"skipped": 原因}``。
+    """
+    last_done = None
+    if exec_date:
+        if review_date is None:
+            review_date = store.prev_trading_day(exec_date)
+    elif review_date:
+        pass
     else:
-        # 非交易日 daily.py 会直接退出、不同步行情，这里也没有新数据可复盘
         if not store.is_trading_day(date.today()):
             print("[review] 非交易日，无新行情，跳过复盘", flush=True)
-            return 0
+            return {"skipped": "非交易日"}
         last_done = store.last_completed_trading_day(date.today())
         review_date = default_review_date(store, date.today())
     if not review_date:
         print("无法确定复盘日期")
-        return 1
+        return {"skipped": "无法确定复盘日期"}
 
     # 1. 获取规则计划
     # 注意：daily.py 以 trade_date（执行日）命名计划文件，而台账/LLM 计划以 as_of（信号日）为键。
     rule_plan = {}
-    if last_done:
-        # 默认路径：直接按「最近已收盘交易日」= 执行日 找计划
-        plan_path = Path(f"data/plans/{last_done}.json")
+    exec_day = exec_date or last_done
+    if exec_day:
+        # 直接按执行日找计划
+        plan_path = Path(f"data/plans/{exec_day}.json")
         if plan_path.exists():
             rule_plan = json.loads(plan_path.read_text(encoding="utf-8"))
             # paper_tracking / llm_plan / llm_review 都以计划的 as_of 为键，回填真实 as_of
@@ -103,7 +121,7 @@ def main() -> int:
 
     if not rule_plan:
         print(f"[review] 未找到 {review_date} 的计划，跳过")
-        return 0
+        return {"skipped": f"未找到 {review_date} 的计划"}
 
     print(f"[review] 复盘信号日: {review_date}，执行日: {rule_plan.get('trade_date', review_date)}",
           flush=True)
@@ -132,7 +150,7 @@ def main() -> int:
         # 整个执行日都没有行情 = 数据尚未同步。不能写一条「全部未成交」的空复盘，
         # 否则会覆盖上一次的正确结果，也会让 LLM 基于空数据做归因。
         print(f"[review] {next_day} 行情尚未同步，跳过复盘", flush=True)
-        return 0
+        return {"skipped": f"{next_day} 行情尚未同步"}
 
     # 4. 构建执行摘要
     execution = {"date": next_day, "orders_executed": [], "orders_missed": []}
@@ -222,15 +240,33 @@ def main() -> int:
                 )
         conn.commit()
 
-    # 5.5 持仓审查（规则 + LLM）
+    # 5.5 纸上组合当日盈亏（逐票盯市，写 daily_pnl）
+    # 幂等：15:30 先用部分数据算一遍，01:00 再用完整数据覆盖
     try:
-        from sequoia_x.recommend.planner import review_positions
-        open_recs_raw = store.open_recs(limit=20)
-        if open_recs_raw:
-            pos_reviews = review_positions(store, store, review_date, open_recs_raw, settings)
-            execution["position_reviews"] = pos_reviews
+        daily = store.compute_daily_pnl(next_day)
+        execution["daily_pnl"] = daily
+        print(f"[review] 纸上组合 {next_day} 当日收益: {daily['day_ret']:+.2f}% "
+              f"（{daily['positions']} 只持仓）", flush=True)
     except Exception as exc:  # noqa: BLE001
-        print(f"[review] 持仓审查跳过：{exc}")
+        daily = None
+        print(f"[review] 每日盈亏计算失败：{exc}")
+
+    # 5.6 持仓审查（给 LLM 复盘提供上下文；只在要调 LLM 时才做，避免白加载行情）
+    if not no_llm:
+        try:
+            from sequoia_x.recommend.planner import review_positions
+            from sequoia_x.recommend.signals import SignalEngine
+            open_recs_raw = store.open_recs(limit=20)
+            if open_recs_raw:
+                settings = get_settings()
+                engine = SignalEngine(
+                    store,
+                    load_start=(date.fromisoformat(next_day) - timedelta(days=400)).isoformat(),
+                ).prepare()
+                pos_reviews = review_positions(store, engine, next_day, open_recs_raw, settings)
+                execution["position_reviews"] = pos_reviews
+        except Exception as exc:  # noqa: BLE001
+            print(f"[review] 持仓审查跳过：{exc}")
 
     # 6. 构建盈亏摘要
     pnl_summary = {
@@ -245,6 +281,13 @@ def main() -> int:
     }
 
     print(f"[review] 执行摘要: {pnl_summary}", flush=True)
+
+    result = {"review_date": review_date, "exec_date": next_day,
+              "execution": execution, "pnl_summary": pnl_summary, "daily_pnl": daily}
+
+    if no_llm:
+        print("[review] 数值部分完成（未调用 LLM）", flush=True)
+        return result
 
     # 7. 调用 LLM 复盘
     try:
@@ -294,7 +337,20 @@ def main() -> int:
             conn.commit()
 
     print(f"\n[review] 完成", flush=True)
-    return 0
+    return result
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="复盘（成交判定 + 收益写回 + 可选 LLM 归因）")
+    ap.add_argument("--date", default=None, help="按信号日 as_of 复盘（手动补跑）")
+    ap.add_argument("--exec-date", default=None, help="按执行日复盘（15:30 收盘结算传今天）")
+    ap.add_argument("--no-llm", action="store_true", help="只做数值部分，不调用 LLM")
+    args = ap.parse_args()
+
+    settings = get_settings()
+    store = Store(settings.db_path, boards_cfg=settings.boards)
+    res = run_review(store, exec_date=args.exec_date, review_date=args.date, no_llm=args.no_llm)
+    return 1 if res.get("skipped") == "无法确定复盘日期" else 0
 
 
 if __name__ == "__main__":

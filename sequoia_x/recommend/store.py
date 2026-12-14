@@ -128,6 +128,22 @@ CREATE TABLE IF NOT EXISTS paper_tracking (
     hold_days INTEGER,
     UNIQUE(date, source, symbol)
 );
+
+-- 纸上组合逐日盯市收益（每个持仓在每个交易日一行）
+CREATE TABLE IF NOT EXISTS daily_pnl (
+    date TEXT NOT NULL,           -- 交易日
+    rec_id INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    name TEXT,
+    weight REAL,                  -- 推荐时的计划权重
+    basis REAL,                   -- 当日收益的基准价：建仓日=开盘价，其余=前一日收盘
+    close REAL,                   -- 当日收盘
+    ret_pct REAL,                 -- 单票当日收益 %
+    contrib_pct REAL,             -- weight * ret_pct，对组合的贡献（百分点）
+    is_entry INTEGER DEFAULT 0,   -- 是否建仓当日
+    PRIMARY KEY (date, rec_id)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_pnl_date ON daily_pnl(date);
 """
 
 
@@ -758,6 +774,118 @@ class Store:
             "by_strategy_10d": {k: _agg(v) for k, v in sorted(strat.items())},
             "total_recs": len({r["id"] for r in rows}),
         }
+
+    # ── 纸上组合逐日盯市 ──
+
+    def compute_daily_pnl(self, d: str) -> dict:
+        """计算纸上组合在交易日 ``d`` 的逐票收益与组合当日收益，写入 daily_pnl。
+
+        纸上组合模型（与 rec 台账一致）：
+        - 每条推荐 = 一个仓位，权重 = rec.weight；
+        - 建仓：执行日（trade_date）开盘价落在 [entry_low, entry_high] 内才算成交；
+        - 持有到 settle 标记 stop/target 的那一天（closed_on）；
+        - 当日收益：建仓日 = 收盘/开盘 - 1；其余 = 收盘/前一日收盘 - 1；
+        - 组合当日收益 ≈ Σ weight × 单票当日收益（忽略复利漂移）。
+
+        幂等：同一天重算会先删后插，所以 15:30 的部分数据可以被 01:00 的完整数据覆盖。
+        手工标记为 closed 的推荐不计入（那是人工清仓，不是跟踪中的仓位）。
+        """
+        prev = self.prev_trading_day(d)
+        if not prev:
+            return {"date": d, "positions": 0, "day_ret": 0.0, "updated": 0}
+
+        with self._conn() as conn:
+            recs = [dict(r) for r in conn.execute(
+                "SELECT * FROM rec WHERE trade_date <= ? "
+                "AND (status='open' OR (status IN ('stop','target') AND closed_on = ?))",
+                (d, d),
+            )]
+            rows = []
+            skipped = {"no_bar": 0, "unfilled": 0}
+            for r in recs:
+                sym = r["symbol"]
+                bar_d = conn.execute(
+                    "SELECT open, close FROM stock_daily WHERE symbol=? AND date=?",
+                    (sym, d),
+                ).fetchone()
+                if not bar_d or not bar_d["close"]:
+                    skipped["no_bar"] += 1
+                    continue
+                is_entry = (r["trade_date"] == d)
+                if is_entry:
+                    # 建仓日：开盘价必须落在买入区间内
+                    lo, hi = r.get("entry_low") or 0, r.get("entry_high") or 0
+                    op = float(bar_d["open"] or 0)
+                    if hi and not (float(lo) <= op <= float(hi)):
+                        skipped["unfilled"] += 1
+                        continue
+                    basis = op
+                else:
+                    bar_p = conn.execute(
+                        "SELECT close FROM stock_daily WHERE symbol=? AND date=?",
+                        (sym, prev),
+                    ).fetchone()
+                    if not bar_p or not bar_p["close"]:
+                        skipped["no_bar"] += 1
+                        continue
+                    basis = float(bar_p["close"])
+                if not basis or basis <= 0:
+                    skipped["no_bar"] += 1
+                    continue
+                close = float(bar_d["close"])
+                ret = (close / basis - 1) * 100
+                weight = float(r.get("weight") or 0)
+                rows.append((
+                    d, int(r["id"]), sym, r.get("name"), weight, basis, close,
+                    round(ret, 4), round(weight * ret, 4), int(is_entry),
+                ))
+
+            conn.execute("DELETE FROM daily_pnl WHERE date=?", (d,))
+            conn.executemany(
+                "INSERT OR REPLACE INTO daily_pnl "
+                "(date, rec_id, symbol, name, weight, basis, close, ret_pct, contrib_pct, is_entry) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            conn.commit()
+
+        rets = [x[7] for x in rows]
+        return {
+            "date": d,
+            "positions": len(rows),
+            "day_ret": round(sum(x[8] for x in rows), 4),
+            "winners": sum(1 for v in rets if v > 0),
+            "losers": sum(1 for v in rets if v < 0),
+            "entries": sum(1 for x in rows if x[9]),
+            "skipped": skipped,
+        }
+
+    def daily_pnl_series(self, limit: int = 60) -> list[dict]:
+        """按交易日聚合的纸上组合收益序列（含累计）。"""
+        with self._conn() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT date, COUNT(*) AS n, SUM(contrib_pct) AS day_ret, "
+                "SUM(CASE WHEN ret_pct > 0 THEN 1 ELSE 0 END) AS winners, "
+                "SUM(CASE WHEN ret_pct < 0 THEN 1 ELSE 0 END) AS losers, "
+                "SUM(is_entry) AS entries "
+                "FROM daily_pnl GROUP BY date ORDER BY date DESC LIMIT ?",
+                (limit,),
+            )]
+            latest = conn.execute("SELECT MAX(date) AS d FROM daily_pnl").fetchone()["d"]
+            detail = [dict(r) for r in conn.execute(
+                "SELECT symbol, name, weight, basis, close, ret_pct, contrib_pct, is_entry "
+                "FROM daily_pnl WHERE date=? ORDER BY contrib_pct DESC",
+                (latest,),
+            )] if latest else []
+        out, equity = [], 1.0
+        for r in reversed(rows):  # 时间正序，按日复利
+            equity *= 1 + float(r["day_ret"] or 0) / 100
+            out.append({
+                **r,
+                "day_ret": round(float(r["day_ret"] or 0), 4),
+                "cum_ret": round((equity - 1) * 100, 4),
+            })
+        return {"dates": out, "latest": latest, "detail": detail}
 
     def open_recs(self, limit: int = 50) -> list[dict]:
         with self._conn() as conn:

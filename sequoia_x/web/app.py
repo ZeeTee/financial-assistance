@@ -103,6 +103,16 @@ def db_explorer() -> FileResponse:
     return FileResponse(str(STATIC_DIR / "db.html"))
 
 
+@app.get("/api/pnl/daily")
+def api_pnl_daily(limit: int = 60) -> JSONResponse:
+    """纸上组合逐日盯市收益（含累计）。"""
+    from sequoia_x.core.config import get_settings
+    from sequoia_x.recommend.store import Store
+
+    st = get_settings()
+    return JSONResponse(Store(st.db_path, boards_cfg=st.boards).daily_pnl_series(limit=limit))
+
+
 @app.get("/api/health")
 def api_health() -> JSONResponse:
     return JSONResponse({"ok": True, "db": _db()})

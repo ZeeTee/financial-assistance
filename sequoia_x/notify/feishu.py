@@ -254,3 +254,64 @@ class FeishuNotifier:
         except requests.RequestException as exc:
             logger.error("\u98de\u4e66\u6301\u4ed3\u5ba1\u67e5\u63a8\u9001\u5f02\u5e38\uff1a{}".format(exc))
 
+    def send_close_summary(self, trade_date, daily=None, settled=0, partial=False):
+        """收盘播报：纸上组合当日收益 + 今日结算情况。
+
+        Args:
+            trade_date: 交易日
+            daily: store.compute_daily_pnl() 的返回值，可为 None
+            settled: 今日新增的 5/10/20 日结算条数
+            partial: 行情覆盖率不足时为 True（提示数字可能被 01:00 修正）
+        """
+        url = self.settings.get_webhook_url("recommend")
+        daily = daily or {}
+        day_ret = float(daily.get("day_ret") or 0)
+        n = int(daily.get("positions") or 0)
+        winners = int(daily.get("winners") or 0)
+        losers = int(daily.get("losers") or 0)
+        entries = int(daily.get("entries") or 0)
+
+        icon = "\U0001f7e2" if day_ret > 0 else ("\U0001f534" if day_ret < 0 else "\u26aa")
+        color = "green" if day_ret > 0 else ("red" if day_ret < 0 else "grey")
+
+        if n:
+            head = "{} **{:+.2f}%**\n持仓 {} 只：涨 {} / 跌 {}{}".format(
+                icon, day_ret, n, winners, losers,
+                "，今日新建仓 {}".format(entries) if entries else "")
+        else:
+            head = "\u26aa 空仓，今日无持仓收益"
+
+        lines = ["**\U0001f4ca 纸上组合**\n{}".format(head)]
+        if settled:
+            lines.append("**\U0001f9fe 台账**\n今日新增 {} 条 5/10/20 日结算".format(settled))
+        if not settled and not n:
+            lines.append("**\U0001f9fe 台账**\n今日无新增结算")
+        if partial:
+            lines.append("**\u26a0\ufe0f 提示**\n收盘时行情尚未完全同步，以上为初步数字，"
+                         "01:00 会用完整数据重算")
+        lines.append("<font color='grey'>{} 收盘结算 · 明细见看板「实盘 / 纸上」</font>".format(trade_date))
+
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "title": {"tag": "plain_text",
+                              "content": "\U0001f4c5 收盘播报 | {}".format(trade_date)},
+                    "template": color,
+                },
+                "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md", "content": x}} for x in lines
+                ],
+            },
+        }
+
+        try:
+            resp = requests.post(url, data=json.dumps(payload),
+                                 headers={"Content-Type": "application/json"}, timeout=10)
+            resp_json = resp.json()
+            if resp.status_code != 200 or resp_json.get("code") != 0:
+                logger.error("飞书收盘播报失败 HTTP={} resp={}".format(resp.status_code, resp.text))
+            else:
+                logger.info("飞书收盘播报成功 {} {:+.2f}%".format(trade_date, day_ret))
+        except requests.RequestException as exc:
+            logger.error("飞书收盘播报异常：{}".format(exc))

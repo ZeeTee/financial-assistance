@@ -126,6 +126,11 @@
     <div class="panel"><h3>最近一次日度计划</h3><div id="livePlan"></div></div>
     <div class="panel"><h3>未平仓推荐</h3><div id="openRecs"></div></div>
     <div class="panel"><h3>纸上跟踪结算（5 / 10 / 20 交易日）</h3><div id="recStats"></div></div>
+    <div class="panel">
+      <h3>纸上组合每日收益 <span class="note">15:30 收盘后初步计算，01:00 用完整数据修正</span></h3>
+      <div id="pnlChart" class="chart"></div>
+      <div id="pnlDetail" style="margin-top:10px"></div>
+    </div>
   </section>
 
   <section id="tab-llm" class="tab">
@@ -171,7 +176,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     btn.classList.add('active');
     $('#tab-' + btn.dataset.tab).classList.add('active');
-    if (btn.dataset.tab === 'live') { loadLive(); loadStats(); }
+    if (btn.dataset.tab === 'live') { loadLive(); loadStats(); loadPnl(); }
     if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
   };
@@ -410,6 +415,46 @@ async function loadStats() {
       <table><thead><tr><th>策略</th><th>样本</th><th>平均收益</th><th>胜率</th></tr></thead><tbody>${st}</tbody></table>` : ''}
     <div class="note" style="margin-top:8px">共 ${s.total_recs} 条推荐记录</div>`
     : '<div class="note">还没有结算记录（需要先运行 daily.py 若干天）</div>';
+}
+
+async function loadPnl() {
+  try {
+    const d = await (await fetch('api/pnl/daily?limit=60')).json();
+    const rows = d.dates || [];
+    const c = chart('pnlChart');
+    if (!rows.length) {
+      if (c) c.clear();
+      $('#pnlDetail').innerHTML = '<div class="note">还没有逐日盈亏记录（有持仓并经过一个交易日后生成）</div>';
+      return;
+    }
+    if (c) {
+      c.setOption({
+        ...baseOption,
+        grid: { ...baseOption.grid, right: 56 },
+        xAxis: { ...baseOption.xAxis, data: rows.map(r => r.date.slice(5)) },
+        yAxis: [
+          { ...baseOption.yAxis, axisLabel: { color: C.text, formatter: v => v + '%' } },
+          { ...baseOption.yAxis, splitLine: { show: false }, axisLabel: { color: C.text, formatter: v => v + '%' } },
+        ],
+        series: [
+          { name: '当日', type: 'bar', data: rows.map(r => ({ value: r.day_ret, itemStyle: { color: r.day_ret >= 0 ? C.up : C.down } })) },
+          { name: '累计', type: 'line', yAxisIndex: 1, data: rows.map(r => r.cum_ret), showSymbol: false, lineStyle: { color: C.accent, width: 2 } },
+        ],
+      }, true);
+    }
+    const det = d.detail || [];
+    $('#pnlDetail').innerHTML = det.length ? `
+      <div class="note" style="margin-bottom:6px">${d.latest} 持仓明细</div>
+      <table><thead><tr><th>代码</th><th>名称</th><th>权重</th><th>基准价</th><th>收盘</th><th>当日</th><th>贡献</th><th>新建仓</th></tr></thead>
+      <tbody>${det.map(r => `<tr><td>${r.symbol}</td><td>${r.name || ''}</td>
+        <td>${((r.weight || 0) * 100).toFixed(1)}%</td><td>${r.basis?.toFixed(2) ?? '—'}</td>
+        <td>${r.close?.toFixed(2) ?? '—'}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td>
+        <td class="${cls(r.contrib_pct)}">${(r.contrib_pct >= 0 ? '+' : '') + r.contrib_pct.toFixed(2)}pp</td>
+        <td>${r.is_entry ? '🆕' : ''}</td></tr>`).join('')}</tbody></table>`
+      : '';
+  } catch (e) {
+    $('#pnlDetail').innerHTML = `<div class="note">每日盈亏加载失败：${e}</div>`;
+  }
 }
 
 $('#btnRefresh').onclick = loadTrades;
