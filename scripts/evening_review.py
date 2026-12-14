@@ -34,34 +34,63 @@ def _load_api_key() -> None:
                 os.environ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY"] = line.split(":", 1)[1].strip()
 
 
+def default_review_date(store, today: date) -> str | None:
+    """夜间批次的默认复盘信号日（as_of）。
+
+    nightly 在 T+1 凌晨 01:00 运行，此时「最近已收盘交易日」是 T。
+    要复盘的是 T 日**已经执行完**的那份计划，它的 as_of 是 T 的前一个交易日。
+
+    不能直接把 T 当 as_of：那会取到「今天刚生成、今天开盘才执行」的新计划，
+    而今天的行情在 01:00 还不存在。
+    """
+    last_done = store.last_completed_trading_day(today)
+    if not last_done:
+        return None
+    return store.prev_trading_day(last_done)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="晚间复盘")
-    ap.add_argument("--date", default=None, help="复盘日期（默认最近交易日）")
+    ap.add_argument("--date", default=None, help="复盘信号日 as_of（默认：上一交易日所执行计划的信号日）")
     args = ap.parse_args()
 
     settings = get_settings()
     store = Store(settings.db_path, boards_cfg=settings.boards)
 
-    review_date = args.date or store.last_completed_trading_day(date.today())
+    if args.date:
+        review_date = args.date
+        last_done = None
+    else:
+        # 非交易日 daily.py 会直接退出、不同步行情，这里也没有新数据可复盘
+        if not store.is_trading_day(date.today()):
+            print("[review] 非交易日，无新行情，跳过复盘", flush=True)
+            return 0
+        last_done = store.last_completed_trading_day(date.today())
+        review_date = default_review_date(store, date.today())
     if not review_date:
         print("无法确定复盘日期")
         return 1
 
-    print(f"[review] 复盘日期: {review_date}", flush=True)
-
-    # 1. 获取当日规则计划
-    # 注意：daily.py 以 trade_date（T+1）命名计划文件，而复盘以 as_of（T）为键，
-    # 两者不同，需要按 trade_date 去找。
+    # 1. 获取规则计划
+    # 注意：daily.py 以 trade_date（执行日）命名计划文件，而台账/LLM 计划以 as_of（信号日）为键。
     rule_plan = {}
-    plan_trade_date = store.next_trading_day(review_date) or review_date
-    for candidate in (plan_trade_date, review_date):
-        plan_path = Path(f"data/plans/{candidate}.json")
+    if last_done:
+        # 默认路径：直接按「最近已收盘交易日」= 执行日 找计划
+        plan_path = Path(f"data/plans/{last_done}.json")
         if plan_path.exists():
-            loaded = json.loads(plan_path.read_text(encoding="utf-8"))
-            # 确认是同一个信号日（避免拿到别的日期的计划）
-            if loaded.get("as_of") == review_date:
-                rule_plan = loaded
-                break
+            rule_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            # paper_tracking / llm_plan / llm_review 都以计划的 as_of 为键，回填真实 as_of
+            review_date = rule_plan.get("as_of") or review_date
+    if not rule_plan:
+        plan_trade_date = store.next_trading_day(review_date) or review_date
+        for candidate in (plan_trade_date, review_date):
+            plan_path = Path(f"data/plans/{candidate}.json")
+            if plan_path.exists():
+                loaded = json.loads(plan_path.read_text(encoding="utf-8"))
+                # 确认是同一个信号日（避免拿到别的日期的计划）
+                if loaded.get("as_of") == review_date:
+                    rule_plan = loaded
+                    break
     if not rule_plan:
         # 尝试从 bt_plan 获取
         with store._conn() as conn:
@@ -75,6 +104,9 @@ def main() -> int:
     if not rule_plan:
         print(f"[review] 未找到 {review_date} 的计划，跳过")
         return 0
+
+    print(f"[review] 复盘信号日: {review_date}，执行日: {rule_plan.get('trade_date', review_date)}",
+          flush=True)
 
     # 2. 获取 LLM 计划
     llm_plan = None
@@ -96,6 +128,11 @@ def main() -> int:
             (next_day,),
         ).fetchall()
     actual_map = {r["symbol"]: dict(r) for r in actual_bars}
+    if not actual_bars:
+        # 整个执行日都没有行情 = 数据尚未同步。不能写一条「全部未成交」的空复盘，
+        # 否则会覆盖上一次的正确结果，也会让 LLM 基于空数据做归因。
+        print(f"[review] {next_day} 行情尚未同步，跳过复盘", flush=True)
+        return 0
 
     # 4. 构建执行摘要
     execution = {"date": next_day, "orders_executed": [], "orders_missed": []}

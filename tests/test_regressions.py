@@ -166,3 +166,33 @@ def test_evening_review_finds_plan_by_trade_date(tmp_path: Path, monkeypatch):
                 found = loaded
                 break
     assert found is not None, "复盘应能通过 trade_date 找到以 as_of 为信号日的计划"
+
+
+# ── evening_review 默认日期差一个交易日（当日执行收益从未被计算）──
+
+
+def test_evening_review_default_targets_last_executed_plan():
+    """夜间批次默认应复盘「上一交易日已执行」的计划，而不是今天待执行的新计划。"""
+    from datetime import date
+    from scripts.evening_review import default_review_date
+
+    class _Store:
+        def last_completed_trading_day(self, today):
+            return "2026-12-14"   # 周一，已收盘
+
+        def prev_trading_day(self, d):
+            return "2026-12-11"   # 周五
+
+    # 周二 01:00 跑批：应复盘周一执行的计划（as_of=周五），而不是周二待执行的
+    assert default_review_date(_Store(), date(2026, 12, 15)) == "2026-12-11"
+
+
+def test_evening_review_default_is_none_without_calendar():
+    from datetime import date
+    from scripts.evening_review import default_review_date
+
+    class _Empty:
+        def last_completed_trading_day(self, today):
+            return None
+
+    assert default_review_date(_Empty(), date(2026, 12, 15)) is None
