@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -144,6 +145,42 @@ CREATE TABLE IF NOT EXISTS daily_pnl (
     PRIMARY KEY (date, rec_id)
 );
 CREATE INDEX IF NOT EXISTS idx_daily_pnl_date ON daily_pnl(date);
+
+-- 每日候选池快照（优化方案 §10.1）
+CREATE TABLE IF NOT EXISTS candidate_pool_run (
+    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of TEXT NOT NULL,
+    trade_date TEXT,
+    config_version TEXT,
+    data_date TEXT,
+    universe INTEGER,            -- 过滤前股票数
+    qualified INTEGER,           -- 过了最低分的数量
+    candidate_count INTEGER,     -- 送入 LLM 的数量
+    truncated INTEGER,
+    filters_json TEXT,           -- 过滤审计
+    llm_model TEXT,
+    prompt_version TEXT,
+    llm_tokens INTEGER,
+    llm_latency_ms INTEGER,
+    llm_status TEXT,             -- ok / degraded / skipped / error
+    llm_error TEXT,
+    created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_pool_run_as_of ON candidate_pool_run(as_of);
+
+-- LLM 对每只候选股的判断（keep / watch / reject 全部记录，§7.2）
+CREATE TABLE IF NOT EXISTS candidate_decision (
+    run_id INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    decision TEXT NOT NULL,      -- keep / watch / reject
+    rank INTEGER,
+    confidence TEXT,
+    evidence_json TEXT,
+    risk_flags_json TEXT,
+    reason TEXT,
+    PRIMARY KEY (run_id, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_decision_symbol ON candidate_decision(symbol);
 """
 
 
@@ -886,6 +923,102 @@ class Store:
                 "cum_ret": round((equity - 1) * 100, 4),
             })
         return {"dates": out, "latest": latest, "detail": detail}
+
+    # ── 候选池与 LLM 决策持久化 ──
+
+    def save_candidate_pool(self, pool, trade_date: str, data_date: str | None,
+                            llm_status: str = "pending", ranking=None,
+                            error: str | None = None) -> int:
+        """保存候选池快照 + LLM 决策。返回 run_id。"""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO candidate_pool_run "
+                "(as_of, trade_date, config_version, data_date, universe, qualified, "
+                "candidate_count, truncated, filters_json, llm_model, prompt_version, "
+                "llm_tokens, llm_latency_ms, llm_status, llm_error, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    pool.as_of, trade_date, pool.config_version, data_date,
+                    int(pool.filters.get("before", pool.universe) or 0),   # universe = 过滤前
+                    int(pool.filters.get("after", pool.universe) or 0),    # qualified = 硬过滤后（最低分之前）
+                    len(pool.candidates), pool.truncated,
+                    json.dumps(pool.filters, ensure_ascii=False),
+                    getattr(ranking, "model_used", None) if ranking else None,
+                    getattr(ranking, "prompt_version", None) if ranking else None,
+                    getattr(ranking, "tokens_used", None) if ranking else None,
+                    getattr(ranking, "latency_ms", None) if ranking else None,
+                    llm_status, error,
+                    datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+            run_id = int(cur.lastrowid)
+            if ranking is not None:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO candidate_decision "
+                    "(run_id, symbol, decision, rank, confidence, evidence_json, risk_flags_json, reason) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    ranking.to_rows(run_id),
+                )
+            conn.commit()
+        return run_id
+
+    def latest_candidate_pool(self, as_of: str | None = None) -> dict | None:
+        """最近一次（或指定日期）候选池运行 + 决策明细。"""
+        with self._conn() as conn:
+            if as_of:
+                run = conn.execute(
+                    "SELECT * FROM candidate_pool_run WHERE as_of=? ORDER BY run_id DESC LIMIT 1",
+                    (as_of,),
+                ).fetchone()
+            else:
+                run = conn.execute(
+                    "SELECT * FROM candidate_pool_run ORDER BY run_id DESC LIMIT 1").fetchone()
+            if not run:
+                return None
+            out = dict(run)
+            if out.get("filters_json"):
+                try:
+                    out["filters"] = json.loads(out["filters_json"])
+                except json.JSONDecodeError:
+                    pass
+            out["decisions"] = [dict(r) for r in conn.execute(
+                "SELECT symbol, decision, rank, confidence, reason, risk_flags_json "
+                "FROM candidate_decision WHERE run_id=? ORDER BY "
+                "CASE decision WHEN 'keep' THEN 0 WHEN 'watch' THEN 1 ELSE 2 END, rank",
+                (out["run_id"],),
+            )]
+            return out
+
+    def decision_outcomes(self, min_date: str | None = None) -> list[dict]:
+        """LLM 决策 vs 后续表现（研究用：被 reject 的股票后来怎么样）。"""
+        where = "WHERE r.as_of >= ?" if min_date else ""
+        params = (min_date,) if min_date else ()
+        with self._conn() as conn:
+            return [dict(x) for x in conn.execute(
+                f"""
+                SELECT r.as_of, d.symbol, d.decision, d.rank,
+                       b5.close  AS close5, b10.close AS close10, b20.close AS close20,
+                       p.open    AS entry_open
+                FROM candidate_decision d
+                JOIN candidate_pool_run r ON r.run_id = d.run_id
+                LEFT JOIN stock_daily p  ON p.symbol = d.symbol
+                     AND p.date = r.trade_date
+                LEFT JOIN stock_daily b5  ON b5.symbol = d.symbol
+                     AND b5.date = (SELECT date FROM trade_calendar
+                                    WHERE is_open=1 AND date > r.as_of
+                                    ORDER BY date LIMIT 1 OFFSET 4)
+                LEFT JOIN stock_daily b10 ON b10.symbol = d.symbol
+                     AND b10.date = (SELECT date FROM trade_calendar
+                                     WHERE is_open=1 AND date > r.as_of
+                                     ORDER BY date LIMIT 1 OFFSET 9)
+                LEFT JOIN stock_daily b20 ON b20.symbol = d.symbol
+                     AND b20.date = (SELECT date FROM trade_calendar
+                                     WHERE is_open=1 AND date > r.as_of
+                                     ORDER BY date LIMIT 1 OFFSET 19)
+                {where}
+                """,
+                params,
+            )]
 
     def open_recs(self, limit: int = 50) -> list[dict]:
         with self._conn() as conn:

@@ -4,8 +4,11 @@
 
 ## 0. 一句话
 
-**Sequoia-X**：沪深主板 A 股推荐系统，每日 01:00 自动出"买/卖/持有"策略，晚间复盘并更新看板；
-量化规则负责算数，LLM 负责解释与取舍，双轨并行供 30 天对比。
+**Sequoia-X**：沪深主板 A 股推荐系统，每日 01:00 自动出"买/卖/持有"策略，20:30 收盘结算，晚间复盘并更新看板。
+**LLM 是候选股分析员，不是交易执行者**：只在统一候选池里做 keep/watch/reject，所有价格/仓位由 Python 算。
+规则组 A 与 LLM 增强组 B 双轨并行，供影子对比。
+
+> 优化方案原文：`docs/optimization-plan.md`（15 节 + 附录）。已实施阶段 0（基线冻结）+ 阶段 1（LLM 二次筛选）。
 
 ## 1. 架构图
 
@@ -110,10 +113,13 @@
 | `recommend/scoring.py` | 打分选股 | 权重见文档 §4.3 |
 | `recommend/regime.py` | 市场闸门 + 宽度 | 空仓时宽度不加分 |
 | `recommend/sizing.py` | 止损/目标/仓位 | 单票≤15%，<5% 丢弃 |
-| `recommend/planner.py` | `generate_plan()` | **回测/实盘唯一入口** |
+| `recommend/planner.py` | `build_candidate_pool()` | **规则与 LLM 共用的唯一候选池入口**（limit=0 完整 / >0 截断） |
+| `recommend/planner.py` | `generate_plan()` | 规则策略（回测/实盘共用） |
+| `recommend/planner.py` | `generate_llm_enhanced_plan()` | 用 LLM keep 结果 + Python sizing 生成计划 |
 | `recommend/planner.py` | `review_positions()` | 持仓审查（hold/reduce/close） |
 | `recommend/store.py` | `compute_daily_pnl()` | 纸上组合逐日盯市（daily_pnl） |
-| `recommend/llm_strategy.py` | LLM 生成 + 校验 + 复盘 | 数值以 Python 为准 |
+| `recommend/llm_ranker.py` | `LLMRanker.rank_candidates()` | **LLM 二次筛选**：keep/watch/reject + evidence + 受控 risk_flags |
+| `recommend/llm_strategy.py` | 复盘 / 持仓审查 | 旧 generate_plan 保留但 daily.py 已不用 |
 | `backtest/*` | 模拟器与自检 | T+1、一字板、停牌前向填充 |
 | `web/*` | 看板与 API | 14 端点、7 tab |
 | `daily.py` / `scripts/evening_review.py` | 晨间/晚间入口 | cron 注入 `.env` + key |
@@ -125,7 +131,9 @@
 初始资金 100,000        单票上限 15%      最多持仓 8
 每笔风险 0.5%          止损 2×ATR（4%~8%）目标 2R/3R
 成本     佣金 0.025% · 印花税 0.05% · 滑点 0.1% · 最低佣金 5 元
-信号     disabled = industry_momentum,breakout_60
+信号     默认启用 = 6 个基线信号（rps/turtle/ma_volume/htf/shakeout/uptrend_ld，bt_run #25 验证过）
+         其余 10 个注册但默认关闭（DISABLED_STRATEGIES）；CONFIG_VERSION=baseline-v1.0
+LLM      二次筛选：LLM_RANKING_ENABLED=true, CANDIDATE_LIMIT=25, KEEP_LIMIT=8, 超时 45s，失败回退规则
 LLM      deepseek-v4.1-flash-1017 @ token-plan.maas.qianwenaiapi.com
 ```
 
@@ -140,6 +148,11 @@ LLM      deepseek-v4.1-flash-1017 @ token-plan.maas.qianwenaiapi.com
 | 融资余额 5 日变化率 | ❌ 134.8 万事件，Q5−Q1 的 T+1 超额 −0.01% |
 | 三年整体（2023-12~2026-12） | +13.48%，年化 4.31%，回撤 −22.53%，超额 −1.20% |
 | 2026 年内 | +17.29% vs 沪深300 −15.34%，靠低仓位躲跌 |
+
+| LLM 作为交易单生成器 | ❌ 会让模型输出价格/仓位，违背职责边界；已改为二次筛选 |
+| LLM 二次筛选（rank-v2） | ✅ 实测 25 只候选 → keep 8 / watch 13 / reject 4，能识别「信号同源」，置信度随数据缺失下调 |
+| max_tokens=4096 的 25 只候选 | ❌ `finish_reason=length` 输出截断 → 非法 JSON；需 8192 + 要求精简 |
+| 自由文本风险标签 | ⚠️ 模型不按枚举写，需中文别名映射回受控词表（`RISK_FLAG_ALIASES`） |
 
 **核心判断**：现有信号体系是"低 Beta 筛选器"，不是稳定 alpha。
 
@@ -179,3 +192,7 @@ crontab: 0 1 * * * /bin/bash .../scripts/nightly.sh
 4. **`turnover_amt` 是成交额**，不是流通市值。
 5. **baostock 已被风控拉黑**，日线只能走新浪；指数/日历可继续用 baostock 小请求。
 6. **cron 不加载 `.bashrc`**，`nightly.sh` 必须显式 source `.env` 并注入 API key。
+7. **`build_candidate_pool(limit=None)` = 用配置默认 25，`limit=0` = 不截断**。规则路径必须传 0，否则被悄悄截到 25 只。
+8. **快照里没有 `atr14_pct/vol_ratio/turnover_amt`**（只有 atr14/volume/turnover），`to_payload()` 现算；否则给 LLM 发全 None。
+9. **新浪日 K 线 15:30 还没发布**，收盘结算必须排在 20:30；脚本会先探测 3 只票再决定是否同步。
+10. **函数内不要重复 `import` 模块级已导入的名字**（如 `planner`），否则整个函数里它变成未赋值的局部变量 → UnboundLocalError。

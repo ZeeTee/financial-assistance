@@ -200,7 +200,11 @@ class MySignal(BaseSignal):
         return (ctx.close.iloc[-1] > ctx.ma20.iloc[-1]) & ...
 ```
 
-配置：`.env` 中 `DISABLED_SIGNALS=htf,shakeout` 可禁用指定信号；**默认全部启用**。
+配置：`.env` 中 `DISABLED_STRATEGIES=...` 控制启用集合。
+
+**默认启用 = 历史 3 年回测验证过的 6 个基线信号**（`rps / turtle / ma_volume / htf / shakeout / uptrend_ld`，对应 `bt_run #25` v1_3y +13.48%）。其余 10 个信号保留在注册表里供研究，但未经验证前不参与正式推荐——这是方案 §2.1「基线冻结」的要求：线上跑的必须是验证过的集合，不能默认全开。
+
+配置版本号 `CONFIG_VERSION`（当前 `baseline-v1.0`）会写入每个计划和候选池快照，保证可追溯。
 
 ### 16 个信号一览
 
@@ -209,19 +213,19 @@ class MySignal(BaseSignal):
 | `rps` | 1.2 | 120日涨幅分位≥90 + 距120日高<10% | 原有 |
 | `turtle` | 1.0 | 突破20日高 + 成交额>1亿 + 阳线 + 真涨 | 原有 |
 | `ma_volume` | 1.0 | MA5上穿MA20 + 量>1.5倍均量 | 原有 |
-| `industry_momentum` | 1.1 | 行业20日收益前20% + 行业内前30% | 原有 |
-| `breakout_60` | 1.0 | 突破60日高 + 放量 + 站上MA60 | 原有 |
+| `industry_momentum` | 1.1 | 行业20日收益前20% + 行业内前30% | 原有（**默认关闭**，隔离回测为负） |
+| `breakout_60` | 1.0 | 突破60日高 + 放量 + 站上MA60 | 原有（**默认关闭**，隔离回测为负） |
 | `htf` | 0.9 | 40日振幅大后10日收敛 + 缩量 | 原有 |
 | `shakeout` | 0.8 | 昨日涨停 + 今日阴线放量 + 不破昨收 | 原有 |
 | `uptrend_ld` | 0.7 | 上升趋势(MA20>MA60)中放量跌停 | 原有 |
-| `macd_cross` | 0.9 | MACD金叉(DIF上穿DEA) + 柱由负转正 | **新增** |
-| `boll_squeeze` | 0.9 | 布林带宽度创20日新低 + 收盘突破上轨 | **新增** |
-| `obv_trend` | 0.8 | OBV的MA20连续上升 + 价格站上MA20 | **新增** |
-| `vol_price_div` | 0.8 | 价格创20日新低 + 成交量低于前次低点 | **新增** |
-| `rsi_bounce` | 0.8 | RSI(14)从<30回升至≥30 + 站上MA20 | **新增** |
-| `gap_up` | 0.8 | 向上跳空>2% + 收盘填补>50% + 放量 | **新增** |
-| `kdj_cross` | 0.7 | KDJ金叉(K上穿D) + J值<30(超卖区) | **新增** |
-| `mean_revert` | 0.7 | 价格<MA20−2σ + RSI<25(极端超卖) | **新增** |
+| `macd_cross` (**默认关闭**) | 0.9 | MACD金叉(DIF上穿DEA) + 柱由负转正 | 新增（**默认关闭**，尚无回测记录） |
+| `boll_squeeze` (**默认关闭**) | 0.9 | 布林带宽度创20日新低 + 收盘突破上轨 | 新增（**默认关闭**，尚无回测记录） |
+| `obv_trend` (**默认关闭**) | 0.8 | OBV的MA20连续上升 + 价格站上MA20 | 新增（**默认关闭**，尚无回测记录） |
+| `vol_price_div` (**默认关闭**) | 0.8 | 价格创20日新低 + 成交量低于前次低点 | 新增（**默认关闭**，尚无回测记录） |
+| `rsi_bounce` (**默认关闭**) | 0.8 | RSI(14)从<30回升至≥30 + 站上MA20 | 新增（**默认关闭**，尚无回测记录） |
+| `gap_up` (**默认关闭**) | 0.8 | 向上跳空>2% + 收盘填补>50% + 放量 | 新增（**默认关闭**，尚无回测记录） |
+| `kdj_cross` (**默认关闭**) | 0.7 | KDJ金叉(K上穿D) + J值<30(超卖区) | 新增（**默认关闭**，尚无回测记录） |
+| `mean_revert` (**默认关闭**) | 0.7 | 价格<MA20−2σ + RSI<25(极端超卖) | 新增（**默认关闭**，尚无回测记录） |
 
 ### 4.2 特征向量（`features.py`）
 
@@ -247,7 +251,11 @@ score = Σ(命中信号 × 权重) + 量价加减分
 减分: 20日涨>40%(-0.3), 振幅>15%(-0.2), 股价<2元(-0.5)
 ```
 
-入选门槛：`score ≥ 1.0`，取前 8 只，同行业最多 2 只。
+权重从信号注册表动态读取（`signal_base.get_signal_weights`），上表是默认启用的 6 个；
+其余 10 个信号各有权重但默认在 `DISABLED_STRATEGIES` 里，不参与打分。
+
+入选门槛：`score ≥ 1.0`。**规则路径**：`build_candidate_pool(limit=0)` 取完整合格集合 → 同行业最多 2 只 → 剩余槽位；
+**LLM 路径**：`build_candidate_pool()` 截断到 25 只 → LLM keep/watch/reject → Python 再施加同样的行业/槽位约束（见 §7）。
 
 ---
 
@@ -377,24 +385,59 @@ llm_strategy.generate_hold_review()
 
 ## 7. LLM 集成
 
+> 2026-12 按《选股质量提升与 LLM 策略研究详细优化方案》重构：LLM 从「生成交易计划」
+> 变为「候选股分析员」——只做 keep/watch/reject 二次筛选，不再输出任何交易数字。
+
 ### 7.1 架构
 
 ```
-FeatureEngine.compute(as_of)
-        ↓ 33列特征 × 3052只
-Top 15 candidates (by score)
-        ↓ JSON
-LLMStrategyEngine.generate_plan()
-        ↓ Prompt (市场状态 + 候选特征 + 因子统计 + 约束)
-deepseek-v4.1-flash-1017
-        ↓ JSON response
-Python 校验层
-  • stop/target/entry ← Python ATR 计算（覆盖 LLM 值）
-  • weight ≤ max_single_weight
-  • 总权重 ≤ 闸门上限
+SignalEngine.snapshot(as_of)
         ↓
-validated_orders → llm_plan 表
+planner.build_candidate_pool()      ← 规则策略与 LLM 策略共用的唯一入口
+        │  硬过滤（ST/次新/流动性/一字板）→ 评分 → 最低分 → 按分排序
+        │  规则路径：limit=0（完整合格集合）
+        │  LLM 路径：limit=25（截断，附过滤审计）
+        ↓
+LLMRanker.rank_candidates()         ← 只输出 keep / watch / reject
+        │  + rank（相对排序，不是概率）
+        │  + evidence（必须引用输入字段）
+        │  + risk_flags（受控词表）
+        ↓
+校验层（llm_ranker._validate）
+        │  未知代码丢弃 · 重复代码保留首条 · 非法枚举降为 watch
+        │  漏项默认 watch（绝不默认 keep）· 中文风险标签映射回受控词表
+        ↓
+planner.generate_llm_enhanced_plan()
+        │  只从原始候选池取股票 → 行业集中度 → 槽位
+        │  sizing.build_orders() 重新计算止损/目标/仓位/买入区间
+        ↓
+candidate_pool_run + candidate_decision 落库 → 飞书推送
 ```
+
+### 7.1b 职责边界（方案 §6.1）
+
+| 决策项 | 谁负责 |
+|---|---|
+| 候选股是否值得保留 | LLM 分析 + Python 白名单校验 |
+| 候选股相对排序 | LLM；Python 做确定性约束 |
+| 买入区间 / 止损 / 止盈 / 单票仓位 | **Python（sizing）** |
+| 总仓位 / 行业集中度 / 持仓数量 | **Python（planner + 市场闸门）** |
+
+**风控不变量**（`tests/test_llm_ranking.py::TestRiskInvariants` 覆盖）：LLM 无权提高单票或总仓位上限、
+无权绕过任何硬过滤、无权改变 ATR/止损算法；同一股票不会因模型重复输出而重复下单；
+订单永远 ⊆ 候选池；deep_bear 闸门 0% 时即使 LLM 说 keep 也是 0 笔订单。
+
+### 7.1c 失败降级（方案 §5.5）
+
+| 异常 | 处理 |
+|---|---|
+| 超时 / 服务不可用 / 非法 JSON | 重试 2 次；仍失败 → `llm_status=degraded`，规则策略照常运行 |
+| 未知股票代码 | 丢弃并记录 warning |
+| 重复股票代码 | 保留先出现的一条 |
+| 非法 decision 枚举 | 降为 watch |
+| 漏掉候选股 | 默认 watch，不得默认 keep |
+| 候选池为空 | 不调用 LLM，`llm_status=skipped` |
+| 输出被截断（`finish_reason=length`） | 视为非法 JSON → 降级（已通过提高 max_tokens 到 8192 + 要求精简输出缓解） |
 
 ### 7.2 API 配置
 

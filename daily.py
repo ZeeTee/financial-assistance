@@ -151,69 +151,105 @@ def main() -> int:
                 if "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY" in line:
                     _os.environ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY"] = line.split(":", 1)[1].strip()
 
-        from sequoia_x.recommend.llm_strategy import LLMStrategyEngine
+        # ── 阶段 1：LLM 二次筛选（方案 §5、§6）──
+        # LLM 只在统一候选池里做 keep/watch/reject；订单全部由 Python 重新生成。
+        from sequoia_x.recommend.llm_ranker import LLMRanker, LLMRankingError
 
-        # 准备候选池（Top 15 by score）——复用上面已算好的特征，不重复计算
-        top_candidates = feat_df.nlargest(15, "score").to_dict("records")
+        pool = planner.build_candidate_pool(store, engine, as_of, settings, positions=existing_positions)
+        log(f"候选池：{len(pool.candidates)} 只（合格 {pool.universe} → 截断 {pool.truncated}），"
+            f"配置 {pool.config_version}")
 
-        # 因子统计（简化版，后续可从 paper_tracking 表计算）
-        factor_stats = {}
+        if not settings.llm_ranking_enabled:
+            log("LLM 二次筛选已关闭（LLM_RANKING_ENABLED=false），仅用规则策略")
+            if not args.dry_run:
+                store.save_candidate_pool(pool, trade_date, as_of, llm_status="skipped",
+                                          error="llm_ranking_enabled=false")
+            llm_plan_obj = None
 
-        llm_engine = LLMStrategyEngine()
-        market_state = rule_plan.get("market", {})
-        positions = rule_plan.get("positions", [])
+        elif pool.candidates.empty:
+            log("候选池为空，不调用 LLM")
+            if not args.dry_run:
+                store.save_candidate_pool(pool, trade_date, as_of, llm_status="skipped",
+                                          error="候选池为空")
+            llm_plan_obj = None
 
-        log("调用 LLM 生成增强策略...")
-        llm_plan_obj = llm_engine.generate_plan(
-            top_candidates, market_state, positions, factor_stats, settings
-        )
-        # 保存 LLM 计划到 DB
-        if not args.dry_run:
-            with store._conn() as conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO llm_plan "
-                    "(as_of, trade_date, market_comment, orders_json, validated_orders_json, "
-                    "risk_warning, model_used, tokens_used, raw_response, created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        as_of, trade_date, llm_plan_obj.market_comment,
-                        json.dumps([{"symbol": o.symbol, "action": o.action, "weight_pct": o.weight_pct,
-                                     "thesis": o.thesis, "risks": o.risks, "invalidation": o.invalidation}
-                                    for o in llm_plan_obj.orders], ensure_ascii=False),
-                        json.dumps([o.__dict__ for o in llm_plan_obj.orders], ensure_ascii=False, default=str),
-                        llm_plan_obj.risk_warning, llm_plan_obj.model_used,
-                        llm_plan_obj.tokens_used, llm_plan_obj.raw_response,
-                        llm_plan_obj.created_at,
-                    ),
+        else:
+            log("调用 LLM 二次筛选候选池...")
+            ranking = None
+            try:
+                ranker = LLMRanker(timeout=settings.llm_timeout_seconds)
+                ranking = ranker.rank_candidates(
+                    pool.to_payload(), pool.market_state,
+                    factor_stats={}, positions=existing_positions,
                 )
-                conn.commit()
-            log(f"LLM 策略已保存：{len(llm_plan_obj.orders)} 笔订单，"
-                f"模型 {llm_plan_obj.model_used}，{llm_plan_obj.tokens_used} tokens")
+                log(f"LLM 筛选完成：keep {len(ranking.kept)} / "
+                    f"watch {sum(1 for d in ranking.decisions.values() if d.decision == 'watch')} / "
+                    f"reject {sum(1 for d in ranking.decisions.values() if d.decision == 'reject')}，"
+                    f"模型 {ranking.model_used}，{ranking.tokens_used} tokens，{ranking.latency_ms}ms")
+                if ranking.warnings:
+                    log(f"LLM 输出校验提示：{'; '.join(ranking.warnings[:5])}")
+                llm_status, llm_error = "ok", None
+            except LLMRankingError as exc:
+                log(f"⚠️ LLM 二次筛选失败：{exc}")
+                if not settings.llm_fail_open_to_rule:
+                    raise
+                ranking, llm_status, llm_error = None, "degraded", str(exc)
 
-            # 纸上跟踪：记录规则 vs LLM 的决策差异
-            _record_paper_tracking(store, as_of, rule_plan, llm_plan_obj)
+            llm_plan_obj = planner.generate_llm_enhanced_plan(
+                pool, ranking, store, settings, positions=existing_positions,
+            ) if ranking else None
 
-            # 推送 LLM 策略到飞书
-            if not args.no_push:
-                try:
-                    from sequoia_x.notify.feishu import FeishuNotifier
-                    llm_orders = [
-                        {"symbol": o.symbol, "name": o.name,
-                         "weight_pct": o.weight_pct, "thesis": o.thesis,
-                         "risks": o.risks}
-                        for o in llm_plan_obj.orders
-                        if str(o.action).lower() == "buy"
-                    ]
-                    FeishuNotifier(settings).send_llm_plan(
-                        orders=llm_orders,
-                        market_comment=llm_plan_obj.market_comment or "",
-                        risk_warning=llm_plan_obj.risk_warning or "",
-                        model_used=llm_plan_obj.model_used,
-                        trade_date=trade_date,
-                    )
-                    log(f"LLM 策略已推送：{len(llm_orders)} 只标的")
-                except Exception as exc:  # noqa: BLE001
-                    log(f"LLM 推送失败（不影响策略）：{exc}")
+            if not args.dry_run:
+                store.save_candidate_pool(pool, trade_date, as_of, llm_status=llm_status,
+                                          ranking=ranking, error=llm_error)
+                # 兼容看板 / 复盘：LLM 增强计划仍写入 llm_plan 表
+                if llm_plan_obj is not None:
+                    with store._conn() as conn:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO llm_plan "
+                            "(as_of, trade_date, market_comment, orders_json, validated_orders_json, "
+                            "risk_warning, model_used, tokens_used, raw_response, created_at) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                as_of, trade_date, llm_plan_obj["llm"].get("market_view", ""),
+                                json.dumps(llm_plan_obj["orders"], ensure_ascii=False),
+                                json.dumps(llm_plan_obj["orders"], ensure_ascii=False),
+                                llm_plan_obj["llm"].get("summary", ""),
+                                llm_plan_obj["llm"].get("model_used", ""),
+                                llm_plan_obj["llm"].get("tokens_used", 0),
+                                ranking.raw_response if ranking else "",
+                                llm_plan_obj["generated_at"],
+                            ),
+                        )
+                        conn.commit()
+                log(f"LLM 增强计划：{len(llm_plan_obj['orders']) if llm_plan_obj else 0} 笔订单（{llm_status}）")
+
+                # 纸上跟踪：规则 vs LLM 增强两套独立决策
+                if llm_plan_obj is not None:
+                    _record_paper_tracking(store, as_of, rule_plan, llm_plan_obj)
+
+                # 推送 LLM 增强策略到飞书
+                if not args.no_push and llm_plan_obj is not None:
+                    try:
+                        from sequoia_x.notify.feishu import FeishuNotifier
+                        dec = {d.symbol: d for d in (ranking.decisions.values() if ranking else [])}
+                        llm_orders = [
+                            {"symbol": o["symbol"], "name": o.get("name", ""),
+                             "weight_pct": o.get("weight", 0),
+                             "thesis": dec.get(o["symbol"]).reason if o["symbol"] in dec else "",
+                             "risks": dec.get(o["symbol"]).risk_flags if o["symbol"] in dec else []}
+                            for o in llm_plan_obj["orders"]
+                        ]
+                        FeishuNotifier(settings).send_llm_plan(
+                            orders=llm_orders,
+                            market_comment=llm_plan_obj["llm"].get("market_view", ""),
+                            risk_warning=llm_plan_obj["llm"].get("summary", ""),
+                            model_used=llm_plan_obj["llm"].get("model_used", ""),
+                            trade_date=trade_date,
+                        )
+                        log(f"LLM 策略已推送：{len(llm_orders)} 只标的")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"LLM 推送失败（不影响策略）：{exc}")
 
             # ── 持仓审查：对每只未平仓持仓给出持有/减仓/清仓建议 ──
             try:
@@ -223,10 +259,11 @@ def main() -> int:
                     log(f"审查 {len(open_recs_raw)} 只持仓...")
                     pos_reviews = review_positions(store, engine, as_of, open_recs_raw, settings)
 
-                    # LLM 增强持仓审查
+                    # LLM 增强持仓审查（沿用 LLMStrategyEngine.generate_hold_review）
                     llm_hold_review = None
                     try:
-                        llm_hold_review = llm_engine.generate_hold_review(
+                        from sequoia_x.recommend.llm_strategy import LLMStrategyEngine
+                        llm_hold_review = LLMStrategyEngine().generate_hold_review(
                             pos_reviews, rule_plan.get("market", {})
                         )
                         log(f"持仓审查完成：{llm_hold_review.model_used}，{llm_hold_review.tokens_used} tokens")
@@ -297,11 +334,15 @@ def _record_paper_tracking(store, as_of: str, rule_plan: dict, llm_plan) -> None
         rows.append((as_of, "rule", o["symbol"], "buy", o.get("weight", 0),
                       o.get("ref_close", 0), None, None, None, 0, 0, 0))
     # LLM 策略的订单——只取 buy
-    for o in llm_plan.orders:
-        if str(o.action).lower() != "buy":
+    orders = llm_plan.orders if hasattr(llm_plan, "orders") else llm_plan.get("orders", [])
+    for o in orders:
+        sym = o.symbol if hasattr(o, "symbol") else o.get("symbol")
+        action = o.action if hasattr(o, "action") else "buy"
+        if str(action).lower() != "buy":
             continue
-        rows.append((as_of, "llm", o.symbol, "buy", o.weight_pct,
-                      o.entry_low, None, None, None, 0, 0, 0))
+        weight = o.weight_pct if hasattr(o, "weight_pct") else o.get("weight", 0)
+        entry_low = o.entry_low if hasattr(o, "entry_low") else o.get("entry_low", 0)
+        rows.append((as_of, "llm", sym, "buy", weight, entry_low, None, None, None, 0, 0, 0))
     if rows:
         with store._conn() as conn:
             conn.executemany(

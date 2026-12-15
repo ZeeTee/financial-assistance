@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -65,6 +66,128 @@ def filter_frame(
     return out, stats
 
 
+# 候选池送入 LLM 的字段（§4.4）：精简、带含义，不送原始宽表
+CANDIDATE_FIELDS = (
+    "symbol", "name", "industry", "score", "strategies",
+    "rps", "pct1d", "pct5", "pct20", "ma5", "ma20", "ma60",
+    "dist_high60", "atr14_pct", "vol_ratio", "turnover_amt", "close",
+)
+# 需要成组判断的行业集中度上限（与 scoring.select 保持一致）
+MAX_PER_INDUSTRY = 2
+
+
+@dataclass
+class CandidatePool:
+    """统一候选池：规则策略与 LLM 增强策略共用的唯一入口。"""
+
+    as_of: str
+    candidates: pd.DataFrame        # 已硬过滤、已评分、按 score 降序
+    market_state: dict
+    filters: dict                   # 过滤审计：每步剔除数
+    slots: int                      # 剩余可开仓槽位
+    config_version: str
+    universe: int                   # 过滤前股票数
+    truncated: int = 0              # 因候选池上限被截断的数量
+
+    def to_payload(self, limit: int | None = None) -> list[dict]:
+        """转成给 LLM 的精简字典列表。
+
+        注意：SignalEngine 的快照里是 atr14 / volume / turnover / vol_ma20，
+        没有特征表才有的 atr14_pct / vol_ratio / turnover_amt。这里按同样的
+        公式现算，保证 LLM 看到的字段与特征表口径一致（否则会全变成 None）。
+        """
+        df = self.candidates if limit is None else self.candidates.head(limit)
+        df = df.copy()
+        if "atr14_pct" not in df.columns and {"atr14", "close"}.issubset(df.columns):
+            df["atr14_pct"] = (df["atr14"] / df["close"].replace(0, float("nan"))).astype(float)
+        if "vol_ratio" not in df.columns and {"volume", "vol_ma20"}.issubset(df.columns):
+            df["vol_ratio"] = (df["volume"] / df["vol_ma20"].replace(0, float("nan"))).astype(float)
+        if "turnover_amt" not in df.columns and "turnover" in df.columns:
+            df["turnover_amt"] = df["turnover"].astype(float)
+        cols = [c for c in CANDIDATE_FIELDS if c in df.columns]
+        out = []
+        for sym, r in df[cols].iterrows():
+            d = {"symbol": str(sym)}
+            for c in cols:
+                if c == "symbol":
+                    continue
+                v = r[c]
+                if isinstance(v, float):
+                    d[c] = round(v, 4)
+                elif hasattr(v, "__iter__") and not isinstance(v, str):
+                    d[c] = list(v)
+                else:
+                    d[c] = v
+            d["data_quality_flags"] = []
+            out.append(d)
+        return out
+
+    def symbols(self) -> set[str]:
+        return set(self.candidates.index.astype(str))
+
+
+def build_candidate_pool(
+    store,
+    engine,
+    as_of: str,
+    settings,
+    positions: list[dict] | None = None,
+    recent_exits: dict[str, int] | None = None,
+    limit: int | None = None,
+) -> CandidatePool:
+    """生成经过硬过滤和排序的统一候选池（§4）。
+
+    这是规则策略和 LLM 增强策略的**同一个**入口：
+    LLM 只能在这个池子里做 keep/watch/reject，不能引入池外股票。
+    回测的 generate_plan 也走这里，保证三条路径的过滤口径一致。
+
+    Args:
+        limit: 候选池上限。``None`` → 用 ``settings.llm_candidate_limit``；``0`` → 不截断
+               （规则路径用完整合格集合）；正整数 → 截断到该数量（LLM 路径用）。
+    """
+    snap = engine.snapshot(as_of)
+    meta = snap.meta if snap.meta is not None else store.meta()
+    frame, fstats = filter_frame(snap.frame, meta, as_of)
+
+    disabled = scoring.parse_strategies(getattr(settings, "disabled_strategies", ""))
+    scored = scoring.attach_meta(scoring.score_frame(frame, disabled=disabled), meta)
+
+    # 冷却期：刚清仓的标的 N 个交易日内不再买回
+    cooldown = int(getattr(settings, "reentry_cooldown_days", 0) or 0)
+    if cooldown > 0 and recent_exits:
+        blocked = {s for s, days in recent_exits.items() if days < cooldown}
+        if blocked:
+            scored = scored[~scored.index.isin(blocked)]
+            fstats["cooldown"] = len(blocked)
+
+    # 只保留过了最低分的股票，按 score 降序
+    min_score = float(getattr(settings, "entry_min_score", 1.0) or 1.0)
+    qualified = scored[scored["score"] >= min_score].sort_values("score", ascending=False)
+    fstats["below_min_score"] = int(len(scored) - len(qualified))
+
+    # limit: None → 用配置默认值；0 → 不截断（规则路径要用完整的合格集合）；>0 → 截断
+    if limit is None:
+        limit = int(getattr(settings, "llm_candidate_limit", 25) or 25)
+    cap = len(qualified) if limit <= 0 else min(int(limit), len(qualified))
+    truncated = max(0, len(qualified) - cap)
+    candidates = qualified.head(cap)
+
+    idx_start = (date.fromisoformat(as_of) - timedelta(days=400)).isoformat()
+    index_df = store.load_index(start=idx_start)
+    market = regime.market_state(index_df, frame, as_of)
+
+    return CandidatePool(
+        as_of=as_of,
+        candidates=candidates,
+        market_state=market,
+        filters=fstats,
+        slots=max(0, int(settings.max_positions) - len(positions or [])),
+        config_version=str(getattr(settings, "config_version", "unversioned")),
+        universe=int(len(frame)),
+        truncated=truncated,
+    )
+
+
 def generate_plan(
     store,
     engine,
@@ -82,32 +205,21 @@ def generate_plan(
         positions: 已持仓（回测里由模拟器传入），用于计算剩余可用仓位。
         available_exposure: 直接指定可用仓位比例（覆盖默认计算）。
     """
-    snap = engine.snapshot(as_of)
-    meta = snap.meta if snap.meta is not None else store.meta()
-    frame, fstats = filter_frame(snap.frame, meta, as_of)
-
-    disabled = scoring.parse_strategies(getattr(settings, "disabled_strategies", ""))
-    scored = scoring.attach_meta(scoring.score_frame(frame, disabled=disabled), meta)
-
-    # 冷却期：刚清仓的标的 N 个交易日内不再买回，避免来回打脸
-    cooldown = int(getattr(settings, "reentry_cooldown_days", 0) or 0)
-    if cooldown > 0 and recent_exits:
-        blocked = {s for s, days in recent_exits.items() if days < cooldown}
-        if blocked:
-            scored = scored[~scored.index.isin(blocked)]
-
+    # 规则策略与 LLM 增强策略共用同一个候选池（同一套硬过滤 / 评分 / 市场状态）
+    # limit=None → 不截断，让规则路径看到完整的合格集合
+    pool = build_candidate_pool(
+        store, engine, as_of, settings,
+        positions=positions, recent_exits=recent_exits, limit=0,  # 0 = 不截断
+    )
+    fstats, market, slots = pool.filters, pool.market_state, pool.slots
+    frame = pool.candidates
     # 剩余仓位槽位：已有持仓 + 新开仓不得超过 max_positions（否则会超配）
-    slots = max(0, int(settings.max_positions) - len(positions or []))
     picks = scoring.select(
-        scored,
+        frame,
         min_score=float(getattr(settings, "entry_min_score", 1.0) or 1.0),
         top=slots,
-        max_per_industry=2,
+        max_per_industry=MAX_PER_INDUSTRY,
     )
-
-    idx_start = (date.fromisoformat(as_of) - timedelta(days=400)).isoformat()
-    index_df = store.load_index(start=idx_start)
-    market = regime.market_state(index_df, frame, as_of)
 
     max_exp = market["max_exposure_pct"] / 100.0
     if exposure_cap is not None:
@@ -144,7 +256,7 @@ def generate_plan(
             "score": round(float(r.get("score", 0.0)), 2),
             "why_not": "行业已达上限或分数不足" if s not in picked else "",
         }
-        for s, r in scored.head(20).iterrows()
+        for s, r in pool.candidates.head(20).iterrows()
         if s not in picked
     ][:6]
 
@@ -155,12 +267,117 @@ def generate_plan(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "market": market,
         "filters": fstats,
-        "universe": int(len(frame)),
+        "universe": pool.universe,
         "orders": [o.to_dict() for o in orders],
         "positions": positions or [],
         "cash_target_pct": round(max(0.0, 1.0 - sum(o.weight for o in orders)) * 100, 1),
         "watchlist": watch,
+        "config_version": pool.config_version,
     }
+
+
+def generate_llm_enhanced_plan(
+    pool: CandidatePool,
+    ranking,                       # LLMRanking（llm_ranker）
+    store,
+    settings,
+    positions: list[dict] | None = None,
+    available_exposure: float | None = None,
+) -> dict:
+    """用 LLM 的 keep/watch/reject 结果 + Python 风控生成最终计划（§6）。
+
+    风控不变量：
+    - 只从 **原始 CandidatePool** 取股票，不信任 LLM 回传的对象；
+    - keep 的股票必须仍在池内（校验层已保证，这里再断言一次）；
+    - 买入区间 / 止损 / 目标 / 仓位全部由 ``sizing.build_orders`` 重新计算；
+    - 行业集中度、槽位、总仓位上限全部由 Python 施加，LLM 无权放宽。
+    """
+    if ranking is None or not ranking.kept:
+        return {
+            "as_of": pool.as_of, "trade_date": store.next_trading_day(pool.as_of),
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "market": pool.market_state, "filters": pool.filters,
+            "universe": pool.universe, "orders": [], "positions": positions or [],
+            "cash_target_pct": 100.0, "watchlist": [],
+            "llm": {"kept": 0, "note": "LLM 未保留任何候选股", "model_used": getattr(ranking, "model_used", "")},
+            "config_version": pool.config_version,
+        }
+
+    pool_syms = pool.symbols()
+    kept = [s for s in ranking.kept if s in pool_syms]
+
+    # 从候选池里取这些股票的行（保留原始评分与量价特征）
+    picks = pool.candidates.loc[[s for s in kept if s in pool.candidates.index]]
+    # 行业集中度：与规则路径一致
+    picks = _apply_industry_cap(picks, MAX_PER_INDUSTRY, slots=pool.slots)
+    if pool.slots and len(picks) > pool.slots:
+        picks = picks.iloc[:pool.slots]
+
+    market = dict(pool.market_state)
+    max_exp = float(market.get("max_exposure_pct", 80)) / 100.0
+    if available_exposure is None:
+        used = sum(float(p.get("weight", 0.0)) for p in (positions or []))
+        available_exposure = max(0.0, max_exp - used)
+
+    cost_pct = 2 * settings.commission + settings.stamp_tax + 2 * settings.slippage
+    orders = sizing.build_orders(
+        picks,
+        risk_per_trade=settings.risk_per_trade,
+        max_single=settings.max_single_weight,
+        max_exposure=available_exposure,
+        min_profit_ratio=float(getattr(settings, "min_profit_cost_ratio", 0.0) or 0.0),
+        cost_pct=cost_pct,
+    )
+    keep_limit = int(getattr(settings, "llm_keep_limit", 8) or 8)
+    if len(orders) > keep_limit:
+        orders = orders[:keep_limit]
+
+    picked = {o.symbol for o in orders}
+    watchlist = [
+        {"symbol": s, "name": str(r.get("name") or ""),
+         "score": round(float(r.get("score", 0.0)), 2),
+         "why_not": "LLM 判定 watch/reject" if s not in picked else ""}
+        for s, r in pool.candidates.iterrows() if s not in picked
+    ][:8]
+
+    return {
+        "as_of": pool.as_of,
+        "trade_date": store.next_trading_day(pool.as_of),
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "market": market,
+        "filters": pool.filters,
+        "universe": pool.universe,
+        "orders": [o.to_dict() for o in orders],
+        "positions": positions or [],
+        "cash_target_pct": round(max(0.0, 1.0 - sum(o.weight for o in orders)) * 100, 1),
+        "watchlist": watchlist,
+        "llm": {
+            "kept": len(ranking.kept),
+            "ordered": len(orders),
+            "model_used": ranking.model_used,
+            "tokens_used": ranking.tokens_used,
+            "prompt_version": ranking.prompt_version,
+            "market_view": ranking.market_view,
+            "summary": ranking.summary,
+            "warnings": ranking.warnings,
+        },
+        "config_version": pool.config_version,
+    }
+
+
+def _apply_industry_cap(df: pd.DataFrame, max_per_industry: int, slots: int) -> pd.DataFrame:
+    """同行业最多保留 N 只（保持原顺序）。"""
+    if df.empty or "industry" not in df.columns:
+        return df
+    seen: dict[str, int] = {}
+    keep_idx = []
+    for sym, row in df.iterrows():
+        ind = str(row.get("industry") or "其他")
+        if seen.get(ind, 0) >= max_per_industry:
+            continue
+        seen[ind] = seen.get(ind, 0) + 1
+        keep_idx.append(sym)
+    return df.loc[keep_idx]
 
 
 def review_positions(

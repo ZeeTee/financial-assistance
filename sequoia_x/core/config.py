@@ -23,10 +23,31 @@ class Settings(BaseSettings):
     entry_min_score: float = 1.0
     # 回测/实盘初始资金
     initial_cash: float = 100_000.0
-    # ── 策略迭代参数 ──
-    # 禁用的策略（逗号分隔）。
-    # 2026 回测：新增的行业动量/60日突破未经证明有效（8 信号全开 -4.26%，基线 -0.70%），默认关闭
-    disabled_strategies: str = ""  # 默认全部启用；禁用示例: "htf,shakeout"
+    # ── 策略基线（阶段 0：基线冻结）──
+    # 线上实际启用的信号集合 = 注册表全部信号 − disabled_strategies。
+    #
+    # 默认值对应历史 3 年回测验证过的基线（bt_run #25, v1_3y, +13.48%），
+    # 即 6 个原始信号：rps / turtle / ma_volume / htf / shakeout / uptrend_ld。
+    # 其余 10 个信号保留在注册表里供研究，但未经验证前不参与正式推荐
+    # （2026 回测：industry_momentum + breakout_60 隔离回测为负；新增 8 个信号尚无回测记录）。
+    #
+    # 想启用实验信号做研究：在 .env 设置 DISABLED_STRATEGIES=""（全开）或指定名单，
+    # 并把 CONFIG_VERSION 改成新版本号，保证实验可追溯。
+    disabled_strategies: str = (
+        "industry_momentum,breakout_60,macd_cross,boll_squeeze,vol_price_div,"
+        "rsi_bounce,kdj_cross,obv_trend,gap_up,mean_revert"
+    )
+    # 策略配置版本：任何影响选股/风控的改动都要改它，并写入每次运行记录
+    config_version: str = "baseline-v1.0"
+    # ── LLM 二次筛选（阶段 1）──
+    # LLM 不生成订单，只对统一候选池输出 keep/watch/reject；Python 用 sizing 重新生成计划
+    llm_ranking_enabled: bool = True
+    llm_candidate_limit: int = 25      # 送入 LLM 的候选池大小
+    llm_keep_limit: int = 8            # 最终计划最多采纳多少个 keep
+    llm_timeout_seconds: float = 45.0
+    # LLM 失败（超时/非法输出）时是否回退到纯规则策略
+    llm_fail_open_to_rule: bool = True
+    llm_prompt_version: str = "rank-v1"
     # 每交易日最多新开仓数量（0=不限）
     max_new_per_day: int = 0
     # 同一标的清仓后的再买入冷却（交易日）
