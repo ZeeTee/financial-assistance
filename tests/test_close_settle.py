@@ -162,3 +162,41 @@ class TestRunReviewNoLlm:
         assert "行情尚未同步" in res["skipped"]
         with store._conn() as conn:
             assert conn.execute("SELECT COUNT(*) FROM daily_pnl").fetchone()[0] == 0
+
+
+def test_close_settle_probe_skips_when_unpublished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """数据源还没发布当天 K 线 → 探测后立即退出，不做 20 分钟的全量同步。"""
+    import scripts.close_settle as cs
+
+    synced = {"called": False}
+
+    class _Store:
+        def universe(self):
+            return ["600000", "600001", "600002"]
+
+        def _sina_code(self, s):
+            return "sh" + s
+
+        def is_trading_day(self, d):
+            return True
+
+        def sync_bars_sina(self, *a, **k):
+            synced["called"] = True
+
+    class _Df:
+        def __init__(self): self.date = ["2026-12-14"]; self.empty = False
+
+    import pandas as pd
+    df = pd.DataFrame({"date": ["2026-12-14"]})   # 最新只到昨天
+    import akshare as ak
+    monkeypatch.setattr(ak, "stock_zh_a_hist_sina", lambda **k: df)
+
+    from sequoia_x.core.config import get_settings
+    st = get_settings()
+    st.db_path = str(tmp_path / "t.db")
+    monkeypatch.setattr(cs, "Store", lambda *a, **k: _Store())
+    monkeypatch.setattr(cs, "get_settings", lambda: st)
+    monkeypatch.setattr("sys.argv", ["close_settle.py", "--date", "2026-12-15"])
+
+    assert cs.main() == 0
+    assert synced["called"] is False

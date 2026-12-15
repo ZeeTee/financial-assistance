@@ -67,7 +67,23 @@ def main() -> int:
 
     # 1. 同步当天行情
     if not args.skip_sync:
-        print(f"[close] 同步 {d} 行情…", flush=True)
+        # 先用 3 只票探一下数据源有没有发布当天 K 线。
+        # 新浪的日线通常收盘后要等一段时间才出来；没出来就别白跑 20 多分钟的同步。
+        probe_syms = store.universe()[:3]
+        published = 0
+        for sym in probe_syms:
+            try:
+                import akshare as ak
+                df = ak.stock_zh_a_hist_sina(symbol=store._sina_code(sym), adjust="hfq")
+                if df is not None and not df.empty and str(df["date"].iloc[-1])[:10] == d:
+                    published += 1
+            except Exception:  # noqa: BLE001
+                pass
+        if published == 0:
+            print(f"[close] {d} 的日 K 线尚未发布（探测 3 只均为空），"
+                  f"退出不空跑；稍后重试或等 01:00 同步", flush=True)
+            return 0
+        print(f"[close] 数据源已发布 {d} 行情（探测 {published}/3），开始同步…", flush=True)
         try:
             store.sync_bars_sina(d, sleep=0.15)
         except Exception as exc:  # noqa: BLE001
@@ -105,7 +121,8 @@ def main() -> int:
         print(f"[close] 复盘失败：{exc}", flush=True)
 
     # 5. 飞书收盘播报（没有持仓也没有结算时不打扰）
-    if not args.no_push and (daily or settled):
+    has_positions = bool(daily and daily.get("positions"))
+    if not args.no_push and (has_positions or settled):
         try:
             from sequoia_x.notify.feishu import FeishuNotifier
 
