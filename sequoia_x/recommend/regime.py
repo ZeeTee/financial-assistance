@@ -54,8 +54,18 @@ def breadth(frame: pd.DataFrame) -> dict[str, float]:
     }
 
 
-def market_state(index_df: pd.DataFrame, frame: pd.DataFrame, as_of: str) -> dict:
-    """当日市场状态：指数位置 + 宽度 + 最终仓位上限。"""
+def market_state(index_df: pd.DataFrame, frame: pd.DataFrame, as_of: str,
+                 gate_mode: str = "block", warn_exposure: float = 0.8) -> dict:
+    """当日市场状态：指数位置 + 宽度 + 仓位上限。
+
+    ``gate_mode``：
+    - ``block``（历史默认）：闸门直接限制总仓位，deep_bear 时 0% = 强制空仓；
+    - ``warn`` ：闸门只提示不拦截——仓位低于 ``warn_exposure``（默认 80%，即 bull 的常规上限）
+      时抬到该值，风险敞口交给 sizing 的风险预算自行决定；高于它的档位不受影响。
+
+    ``max_exposure_pct`` 始终保留闸门的**建议**仓位，供展示与审计；
+    真正参与下单的是 ``effective_max_exposure_pct``。
+    """
     df = index_df[index_df["date"] <= as_of]
     close = ma20 = ma60 = float("nan")
     if len(df) >= 60:
@@ -77,6 +87,14 @@ def market_state(index_df: pd.DataFrame, frame: pd.DataFrame, as_of: str) -> dic
         max_exposure = round(min(max_exposure + 0.1, 0.8), 2)
         note += "；市场宽度偏强，小幅放宽"
 
+    # 闸门模式：warn 时只提示不拦截
+    effective = max_exposure
+    gate_note = ""
+    if gate_mode == "warn" and max_exposure < warn_exposure:
+        effective = float(warn_exposure)
+        gate_note = (f"闸门只提示不拦截：{regime} 建议仓位 {max_exposure * 100:.0f}%，"
+                     f"本次按 {effective * 100:.0f}% 上限执行，敞口由风险预算决定")
+
     return {
         "regime": regime,
         "note": note,
@@ -85,4 +103,7 @@ def market_state(index_df: pd.DataFrame, frame: pd.DataFrame, as_of: str) -> dic
         "ma60": round(ma60, 2) if ma60 == ma60 else None,
         "breadth": b,
         "max_exposure_pct": round(max_exposure * 100, 1),
+        "effective_max_exposure_pct": round(effective * 100, 1),
+        "gate_mode": gate_mode,
+        "gate_note": gate_note,
     }

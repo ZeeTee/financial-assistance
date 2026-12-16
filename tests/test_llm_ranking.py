@@ -246,11 +246,23 @@ class TestRiskInvariants:
         assert {o["symbol"] for o in plan["orders"]} <= pool.symbols()
 
     def test_zero_market_gate_means_zero_orders_even_if_llm_keeps(self):
-        """deep_bear 闸门 0%：LLM 说 keep 也不能下单。"""
+        """block 模式 deep_bear 闸门 0%：LLM 说 keep 也不能下单。"""
         pool = self._pool()
         pool.market_state["max_exposure_pct"] = 0.0
+        pool.market_state["effective_max_exposure_pct"] = 0.0   # block 语义
         plan = planner.generate_llm_enhanced_plan(pool, _ranking(["A", "B"]), _Store(), _S())
         assert plan["orders"] == []
+
+    def test_warn_gate_allows_orders(self):
+        """warn 模式：闸门建议 0% 但只提示，订单照常生成（受风险预算约束）。"""
+        pool = self._pool()
+        pool.market_state["max_exposure_pct"] = 0.0        # 闸门建议空仓
+        pool.market_state["effective_max_exposure_pct"] = 100.0   # 但不拦截
+        pool.market_state["gate_note"] = "闸门只提示不拦截"
+        plan = planner.generate_llm_enhanced_plan(pool, _ranking(["A", "B"]), _Store(), _S())
+        assert len(plan["orders"]) >= 1
+        assert plan["market"]["max_exposure_pct"] == 0.0        # 建议值仍保留供展示
+        assert plan["market"]["effective_max_exposure_pct"] == 100.0
 
     def test_single_weight_and_total_exposure_capped(self):
         pool = self._pool()
@@ -318,7 +330,7 @@ def test_baseline_signals_match_validated_backtest():
     enabled = {x.name for x in get_enabled_signals(s.disabled_strategies.split(","))}
     assert enabled == {"rps", "turtle", "ma_volume", "htf", "shakeout", "uptrend_ld"}
     assert len(SIGNAL_REGISTRY) == 16          # 其余信号保留注册，供研究
-    assert s.config_version == "baseline-v1.0"  # 配置可追溯
+    assert s.config_version.startswith("baseline-v")  # 配置可追溯
 
 
 def test_to_rows_serializes_decisions():

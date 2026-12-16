@@ -254,17 +254,23 @@ class FeishuNotifier:
         except requests.RequestException as exc:
             logger.error("\u98de\u4e66\u6301\u4ed3\u5ba1\u67e5\u63a8\u9001\u5f02\u5e38\uff1a{}".format(exc))
 
-    def send_close_summary(self, trade_date, daily=None, settled=0, partial=False):
-        """收盘播报：纸上组合当日收益 + 今日结算情况。
+    def send_close_summary(self, trade_date, daily=None, settled=0, partial=False,
+                           market=None, orders=0):
+        """收盘播报：纸上组合当日收益 + 今日计划 + 市场状态。
+
+        每个交易日都会推一条（空仓也推），作为「系统还在跑」的确认。
 
         Args:
             trade_date: 交易日
             daily: store.compute_daily_pnl() 的返回值，可为 None
             settled: 今日新增的 5/10/20 日结算条数
             partial: 行情覆盖率不足时为 True（提示数字可能被 01:00 修正）
+            market: 计划里的 market 字段（regime / 建议仓位 / gate_note）
+            orders: 今日计划（上一交易日收盘生成）的订单数
         """
         url = self.settings.get_webhook_url("recommend")
         daily = daily or {}
+        market = market or {}
         day_ret = float(daily.get("day_ret") or 0)
         n = int(daily.get("positions") or 0)
         winners = int(daily.get("winners") or 0)
@@ -279,16 +285,33 @@ class FeishuNotifier:
                 icon, day_ret, n, winners, losers,
                 "，今日新建仓 {}".format(entries) if entries else "")
         else:
-            head = "\u26aa 空仓，今日无持仓收益"
-
+            head = "\u26aa **空仓**，今日无持仓收益"
         lines = ["**\U0001f4ca 纸上组合**\n{}".format(head)]
-        if settled:
-            lines.append("**\U0001f9fe 台账**\n今日新增 {} 条 5/10/20 日结算".format(settled))
-        if not settled and not n:
-            lines.append("**\U0001f9fe 台账**\n今日无新增结算")
+
+        # 今日计划：空仓时这是最有信息量的一条
+        regime = market.get("regime")
+        if regime:
+            plan_txt = "{} 笔订单".format(orders) if orders else "无订单（无合格候选或已满仓）"
+            gate = ""
+            if market.get("gate_note"):
+                gate = "\n<font color='orange'>{}</font>".format(market["gate_note"])
+            lines.append("**\U0001f4cb 今日计划**\n{} · 市场 **{}**（建议仓位 {:.0f}%）{}{}".format(
+                plan_txt, regime, float(market.get("max_exposure_pct") or 0),
+                "" if market.get("effective_max_exposure_pct") in (None,) else
+                "，实际上限 {:.0f}%".format(float(market["effective_max_exposure_pct"])),
+                gate))
+        elif orders:
+            lines.append("**\U0001f4cb 今日计划**\n{} 笔订单".format(orders))
+
+        lines.append("**\U0001f9fe 台账**\n{}".format(
+            "今日新增 {} 条 5/10/20 日结算".format(settled) if settled else "今日无新增结算"))
+
         if partial:
             lines.append("**\u26a0\ufe0f 提示**\n收盘时行情尚未完全同步，以上为初步数字，"
                          "01:00 会用完整数据重算")
+        if not n and not orders:
+            lines.append("<font color='grey'>空仓期间每天收盘都会收到这条确认；"
+                         "有买入计划或持仓收益时内容会自动变化</font>")
         lines.append("<font color='grey'>{} 收盘结算 · 明细见看板「实盘 / 纸上」</font>".format(trade_date))
 
         payload = {
@@ -312,6 +335,6 @@ class FeishuNotifier:
             if resp.status_code != 200 or resp_json.get("code") != 0:
                 logger.error("飞书收盘播报失败 HTTP={} resp={}".format(resp.status_code, resp.text))
             else:
-                logger.info("飞书收盘播报成功 {} {:+.2f}%".format(trade_date, day_ret))
+                logger.info("飞书收盘播报成功 {} {:+.2f}% 持仓{}".format(trade_date, day_ret, n))
         except requests.RequestException as exc:
             logger.error("飞书收盘播报异常：{}".format(exc))

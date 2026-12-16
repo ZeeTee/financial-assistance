@@ -38,7 +38,16 @@ class Settings(BaseSettings):
         "rsi_bounce,kdj_cross,obv_trend,gap_up,mean_revert"
     )
     # 策略配置版本：任何影响选股/风控的改动都要改它，并写入每次运行记录
-    config_version: str = "baseline-v1.0"
+    # v1.1：市场闸门改为 warn（只提示不拦截）
+    config_version: str = "baseline-v1.1"
+    # ── 市场闸门模式 ──
+    # block = 闸门直接限制总仓位（deep_bear 0% = 强制空仓，历史基线口径）
+    # warn  = 闸门只提示不拦截，敞口交给 sizing 的风险预算（当前实盘口径）
+    # 复现历史回测：MARKET_GATE_MODE=block
+    market_gate_mode: str = "warn"
+    # warn 模式下的常规仓位上限：闸门低于此值时抬到该值，高于它时不变
+    # （默认 80% = bull 档位的上限，避免把正常档位也放大）
+    market_gate_warn_exposure_pct: float = 80.0
     # ── LLM 二次筛选（阶段 1）──
     # LLM 不生成订单，只对统一候选池输出 keep/watch/reject；Python 用 sizing 重新生成计划
     llm_ranking_enabled: bool = True

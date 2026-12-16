@@ -92,7 +92,7 @@
 
 20:30  cron → close_settle.sh（当天收盘后）
        ① 先探测 3 只票确认数据源已发布，再同步当天行情（覆盖率 <90% 告警）② 台账结算 ③ 复盘当天执行（不调 LLM）
-       ④ 纸上组合逐日盈亏 → daily_pnl ⑤ 飞书「收盘播报」
+       ④ 纸上组合逐日盈亏 → daily_pnl ⑤ 飞书「收盘播报」（每天推，空仓也推）
        与 01:00 互斥（flock）；写库幂等，01:00 用完整数据覆盖
 
 收益计算时点：
@@ -131,6 +131,8 @@
 初始资金 100,000        单票上限 15%      最多持仓 8
 每笔风险 0.5%          止损 2×ATR（4%~8%）目标 2R/3R
 成本     佣金 0.025% · 印花税 0.05% · 滑点 0.1% · 最低佣金 5 元
+闸门     MARKET_GATE_MODE=warn（默认，只提示不拦截）/ block（历史口径，deep_bear 强制空仓）
+         warn 上限 MARKET_GATE_WARN_EXPOSURE_PCT=80（不低于闸门建议值，也不放大 bull）
 信号     默认启用 = 6 个基线信号（rps/turtle/ma_volume/htf/shakeout/uptrend_ld，bt_run #25 验证过）
          其余 10 个注册但默认关闭（DISABLED_STRATEGIES）；CONFIG_VERSION=baseline-v1.0
 LLM      二次筛选：LLM_RANKING_ENABLED=true, CANDIDATE_LIMIT=25, KEEP_LIMIT=8, 超时 45s，失败回退规则
@@ -149,6 +151,8 @@ LLM      deepseek-v4.1-flash-1017 @ token-plan.maas.qianwenaiapi.com
 | 三年整体（2023-12~2026-12） | +13.48%，年化 4.31%，回撤 −22.53%，超额 −1.20% |
 | 2026 年内 | +17.29% vs 沪深300 −15.34%，靠低仓位躲跌 |
 
+| 闸门 warn（只提示） | ⚠️ 2026-12 使用者要求：deep_bear 也出单（实测 8 笔 / 70.9% 敞口）。
+  历史 3 年基线是 block 口径，两者不可直接比较；复现旧结果需 MARKET_GATE_MODE=block |
 | LLM 作为交易单生成器 | ❌ 会让模型输出价格/仓位，违背职责边界；已改为二次筛选 |
 | LLM 二次筛选（rank-v2） | ✅ 实测 25 只候选 → keep 8 / watch 13 / reject 4，能识别「信号同源」，置信度随数据缺失下调 |
 | max_tokens=4096 的 25 只候选 | ❌ `finish_reason=length` 输出截断 → 非法 JSON；需 8192 + 要求精简 |
@@ -196,3 +200,5 @@ crontab: 0 1 * * * /bin/bash .../scripts/nightly.sh
 8. **快照里没有 `atr14_pct/vol_ratio/turnover_amt`**（只有 atr14/volume/turnover），`to_payload()` 现算；否则给 LLM 发全 None。
 9. **新浪日 K 线 15:30 还没发布**，收盘结算必须排在 20:30；脚本会先探测 3 只票再决定是否同步。
 10. **函数内不要重复 `import` 模块级已导入的名字**（如 `planner`），否则整个函数里它变成未赋值的局部变量 → UnboundLocalError。
+11. **闸门看 `effective_max_exposure_pct` 而不是 `max_exposure_pct`**。前者才是下单用的值；
+    后者是闸门建议值，只用于展示/审计。改闸门逻辑时两处都要看（generate_plan 与 generate_llm_enhanced_plan）。

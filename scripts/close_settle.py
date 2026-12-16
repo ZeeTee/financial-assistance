@@ -21,6 +21,7 @@ LLM 归因仍然留在 01:00 的夜间批次（那时数据完整），避免同
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -120,13 +121,25 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"[close] 复盘失败：{exc}", flush=True)
 
-    # 5. 飞书收盘播报（没有持仓也没有结算时不打扰）
-    has_positions = bool(daily and daily.get("positions"))
-    if not args.no_push and (has_positions or settled):
+    # 5. 飞书收盘播报：每个交易日都推，空仓也推（作为「系统在跑」的确认）
+    plan_market, plan_orders = {}, 0
+    plan_path = Path(f"data/plans/{d}.json")
+    if plan_path.exists():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            plan_market = plan.get("market") or {}
+            plan_orders = len(plan.get("orders") or [])
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"[close] 读取计划失败（不影响播报）：{exc}", flush=True)
+
+    if not args.no_push:
         try:
             from sequoia_x.notify.feishu import FeishuNotifier
 
-            FeishuNotifier(settings).send_close_summary(d, daily=daily, settled=settled, partial=partial)
+            FeishuNotifier(settings).send_close_summary(
+                d, daily=daily, settled=settled, partial=partial,
+                market=plan_market, orders=plan_orders,
+            )
             print("[close] 收盘播报已推送", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[close] 推送失败：{exc}", flush=True)

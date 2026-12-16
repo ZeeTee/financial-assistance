@@ -174,7 +174,11 @@ def build_candidate_pool(
 
     idx_start = (date.fromisoformat(as_of) - timedelta(days=400)).isoformat()
     index_df = store.load_index(start=idx_start)
-    market = regime.market_state(index_df, frame, as_of)
+    market = regime.market_state(
+        index_df, frame, as_of,
+        gate_mode=str(getattr(settings, "market_gate_mode", "block") or "block"),
+        warn_exposure=float(getattr(settings, "market_gate_warn_exposure_pct", 80.0)) / 100.0,
+    )
 
     return CandidatePool(
         as_of=as_of,
@@ -221,12 +225,15 @@ def generate_plan(
         max_per_industry=MAX_PER_INDUSTRY,
     )
 
-    max_exp = market["max_exposure_pct"] / 100.0
+    # 下单用 effective（warn 模式 = 不拦截）；max_exposure_pct 保留为闸门建议值
+    max_exp = float(market.get("effective_max_exposure_pct",
+                               market["max_exposure_pct"])) / 100.0
     if exposure_cap is not None:
         # 对照实验：忽略市场闸门，用固定仓位上限
         max_exp = max(0.0, min(1.0, exposure_cap))
         market["note"] += "；本次运行忽略闸门（对照实验）"
         market["max_exposure_pct"] = round(max_exp * 100, 1)
+        market["effective_max_exposure_pct"] = round(max_exp * 100, 1)
     if available_exposure is None:
         used = sum(float(p.get("weight", 0.0)) for p in (positions or []))
         available_exposure = max(0.0, max_exp - used)
@@ -314,7 +321,8 @@ def generate_llm_enhanced_plan(
         picks = picks.iloc[:pool.slots]
 
     market = dict(pool.market_state)
-    max_exp = float(market.get("max_exposure_pct", 80)) / 100.0
+    max_exp = float(market.get("effective_max_exposure_pct",
+                               market.get("max_exposure_pct", 80))) / 100.0
     if available_exposure is None:
         used = sum(float(p.get("weight", 0.0)) for p in (positions or []))
         available_exposure = max(0.0, max_exp - used)
