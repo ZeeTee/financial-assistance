@@ -166,7 +166,9 @@ web/static/index.html   ← 单页看板（ECharts）
 | `rec` / `rec_settlement` | 15 / 45 | 推荐台账 + 5/10/20日结算 |
 | `llm_plan` | 1 | LLM 策略记录 |
 | `llm_review` | 1 | LLM 复盘记录 |
-| `paper_tracking` | 0 | 规则 vs LLM 纸上跟踪 |
+| `paper_tracking` | 0 | 规则 vs LLM 纸上跟踪（T+1 单日） |
+| `paper_outcome` | — | **多周期跟踪**：rule/llm 两套 × T+1/5/10/20 + 超额 + MAE/MFE |
+| `candidate_pool_run` / `candidate_decision` | — | 候选池快照 + LLM 逐票决策（keep/watch/reject） |
 | `bt_run/trade/equity/plan` | 25/1985/4726/4726 | 回测数据 |
 
 ### 3.3 数据口径
@@ -491,6 +493,30 @@ evening_review.py
 
 实测效果：LLM 成功发现了"持仓与仓位上限矛盾"的风控隐患。
 
+### 7.5 多周期跟踪与归因（`paper_outcome`，阶段 2）
+
+优化方案 §7 要求：不能只记成交的股票，要记**全部候选决策**，并用**可执行口径**算收益。
+`paper_outcome` 一行 = 一个信号日 × 一套组合 × 一只股票：
+
+| 维度 | rule 组 | llm 组 |
+|---|---|---|
+| 记录范围 | 计划里的订单 | 全部候选（keep / watch / reject） |
+| 入场判定 | **可执行**：开盘价须在 `[entry_low, entry_high]` 内，一字涨停买不进 | **信号研究**：按执行日开盘价假设买入 |
+| 费用 | 扣往返成本（佣金+印花税+滑点 ≈0.3%） | 不扣（毛收益） |
+| 用途 | 组合真实可执行表现 | 回答「LLM 保留/排除的股票后来怎么走」 |
+
+**字段**：`ret_1d/5d/10d/20d`、`excess_*`（同期沪深300 超额）、`mae/mfe`（20 日窗口）与
+`mae_5d/mfe_5d`（5 日窗口）、`entry_status`（filled / gap_up / unfilled / limit_up / suspended / no_data）。
+
+**结算规则**：只用已成熟窗口——第 k 个交易日的收益必须等那天收盘数据入库后才写，
+`settled_horizon` 只增不减，回退 as_of 不会抹掉已有结果。
+
+**归因查询**（`Store.paper_outcome_stats`）按 `source × decision` 汇总样本数、净收益、
+超额、胜率、盈亏比、平均盈亏、MAE/MFE、成交率。这是判断「LLM 筛选是否真的有区分度」
+的唯一依据——如果 keep 与 reject 的 T+5/T+20 收益没有差别，就不该上线 LLM 增强。
+
+看板「🤖 LLM」tab 有「候选决策归因」表，可切换 T+1/5/10/20。
+
 ---
 
 ## 8. 看板与 API
@@ -518,6 +544,8 @@ evening_review.py
 | `GET /api/llm/review?date=` | 复盘详情 |
 | `GET /api/paper-tracking?days=N` | 纸上跟踪明细 |
 | `GET /api/paper-tracking/stats` | 规则 vs LLM 对比统计 |
+| `GET /api/paper-outcomes/stats?horizon=5&since=` | 候选决策归因（rule / keep / watch / reject） |
+| `GET /api/paper-outcomes?signal_date=&limit=` | 多周期跟踪明细（含未成交与被拒绝的股票） |
 | `GET /api/pnl/daily?limit=N` | 纸上组合逐日盯市收益（含累计 + 最新持仓明细） |
 | `GET /api/health` | 健康检查 |
 

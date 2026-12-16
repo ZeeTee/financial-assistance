@@ -251,7 +251,20 @@ def run_review(
         daily = None
         print(f"[review] 每日盈亏计算失败：{exc}")
 
-    # 5.6 持仓审查（给 LLM 复盘提供上下文；只在要调 LLM 时才做，避免白加载行情）
+    # 5.6 纸上跟踪多周期（方案 §7）：rule / llm 两组一起写入并结算已成熟窗口
+    try:
+        seeded = store.seed_paper_outcomes(
+            review_date, next_day, rule_plan,
+            decisions=store.decisions_for(review_date), settings=get_settings(),
+        )
+        settled = store.settle_paper_outcomes(next_day)
+        print(f"[review] 纸上跟踪：写入 {seeded} 行，结算 {settled['settled']} 行（≤{next_day}）",
+              flush=True)
+        execution["paper_outcomes"] = {"seeded": seeded, "settled": settled["settled"]}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[review] 纸上跟踪失败：{exc}")
+
+    # 5.7 持仓审查（给 LLM 复盘提供上下文；只在要调 LLM 时才做，避免白加载行情）
     if not no_llm:
         try:
             from sequoia_x.recommend.planner import review_positions

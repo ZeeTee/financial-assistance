@@ -143,6 +143,19 @@
     </div>
     <div id="llmPlanDetail"></div>
     <div class="panel" style="margin-top:14px">
+      <h3>候选决策归因 <span class="note">LLM 保留的股票，后来真的更好吗？含被 reject 的对照</span></h3>
+      <div class="filters">
+        <select id="poHorizon">
+          <option value="1">T+1</option>
+          <option value="5" selected>T+5</option>
+          <option value="10">T+10</option>
+          <option value="20">T+20</option>
+        </select>
+        <span class="note" id="poNote"></span>
+      </div>
+      <div id="poStats"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
       <h3>最近复盘</h3>
       <div id="llmReviews"></div>
     </div>
@@ -179,6 +192,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     if (btn.dataset.tab === 'live') { loadLive(); loadStats(); loadPnl(); }
     if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
+    if (btn.dataset.tab === 'llm') loadPaperOutcomes();
   };
 });
 
@@ -417,6 +431,42 @@ async function loadStats() {
     : '<div class="note">还没有结算记录（需要先运行 daily.py 若干天）</div>';
 }
 
+async function loadPaperOutcomes() {
+  const h = $('#poHorizon') ? $('#poHorizon').value : '5';
+  try {
+    const d = await (await fetch(`api/paper-outcomes/stats?horizon=${h}`)).json();
+    const g = d.groups || [];
+    if (!g.length) {
+      $('#poStats').innerHTML = '<div class="note">还没有成熟的跟踪样本（需要至少持有到 T+' + h + '）</div>';
+      if ($('#poNote')) $('#poNote').textContent = '';
+      return;
+    }
+    const label = { buy: '规则买入', keep: 'LLM keep', watch: 'LLM watch', reject: 'LLM reject' };
+    $('#poStats').innerHTML = `
+      <table><thead><tr>
+        <th>分组</th><th>样本</th><th>净收益</th><th>超额</th><th>胜率</th>
+        <th>盈亏比</th><th>平均盈利</th><th>平均亏损</th><th>MAE</th><th>MFE</th><th>成交率</th>
+      </tr></thead><tbody>${g.map(r => `<tr>
+        <td>${label[r.decision] || r.decision}</td>
+        <td>${r.n}</td>
+        <td class="${cls(r.avg_ret)}">${fmtPct(r.avg_ret)}</td>
+        <td class="${cls(r.avg_excess)}">${fmtPct(r.avg_excess)}</td>
+        <td>${r.win_rate}%</td>
+        <td>${r.pl_ratio ?? '—'}</td>
+        <td class="${cls(r.avg_win)}">${fmtPct(r.avg_win)}</td>
+        <td class="${cls(r.avg_loss)}">${fmtPct(r.avg_loss)}</td>
+        <td class="neg">${fmtPct(r.avg_mae)}</td>
+        <td class="pos">${fmtPct(r.avg_mfe)}</td>
+        <td>${r.fill_rate ?? '—'}%</td>
+      </tr>`).join('')}</tbody></table>`;
+    if ($('#poNote')) {
+      $('#poNote').textContent = '规则组为可执行口径（扣费、需开盘在买入区间内）；LLM 组为信号研究口径（按开盘价假设买入）';
+    }
+  } catch (e) {
+    $('#poStats').innerHTML = `<div class="note">加载失败：${e}</div>`;
+  }
+}
+
 async function loadPnl() {
   try {
     const d = await (await fetch('api/pnl/daily?limit=60')).json();
@@ -458,6 +508,7 @@ async function loadPnl() {
 }
 
 $('#btnRefresh').onclick = loadTrades;
+if ($('#poHorizon')) $('#poHorizon').onchange = loadPaperOutcomes;
 $('#btnCsv').onclick = () => {
   const rows = window._tradeRows || [];
   const head = Object.keys(rows[0] || {});

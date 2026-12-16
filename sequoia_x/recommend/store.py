@@ -181,6 +181,33 @@ CREATE TABLE IF NOT EXISTS candidate_decision (
     PRIMARY KEY (run_id, symbol)
 );
 CREATE INDEX IF NOT EXISTS idx_candidate_decision_symbol ON candidate_decision(symbol);
+
+-- 纸上跟踪多周期结果（方案 §7.2 / §10.1 paper_signal_outcome）
+-- 一行 = 一个信号日 × 一套组合 × 一只股票；rule 组只记被选中下单的，llm 组记全部候选决策
+CREATE TABLE IF NOT EXISTS paper_outcome (
+    signal_date TEXT NOT NULL,     -- 信号日 as_of
+    trade_date TEXT,               -- 执行日（T+1）
+    source TEXT NOT NULL,          -- rule / llm
+    symbol TEXT NOT NULL,
+    name TEXT,
+    decision TEXT,                 -- rule: buy；llm: keep / watch / reject
+    basis TEXT,                    -- executable（可执行，扣费用）/ signal（信号研究，毛收益）
+    rule_score REAL,
+    llm_rank INTEGER,
+    entry_status TEXT,             -- filled / unfilled / gap_up / limit_up / suspended / no_data
+    entry_price REAL,              -- 实际（或假设）入场价
+    ref_close REAL,                -- 信号日收盘
+    fees_pct REAL,                 -- 往返费用（百分点）
+    ret_1d REAL, ret_5d REAL, ret_10d REAL, ret_20d REAL,
+    excess_1d REAL, excess_5d REAL, excess_10d REAL, excess_20d REAL,
+    mae REAL, mfe REAL,            -- 20 日窗口最大不利 / 有利波动
+    mae_5d REAL, mfe_5d REAL,      -- 5 日窗口（不同持有期的风险不同，不能混用）
+    settled_horizon INTEGER DEFAULT 0,   -- 已结算到第几个交易日（0/1/5/10/20）
+    updated_at TEXT,
+    PRIMARY KEY (signal_date, source, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_paper_outcome_trade ON paper_outcome(trade_date);
+CREATE INDEX IF NOT EXISTS idx_paper_outcome_group ON paper_outcome(source, decision);
 """
 
 
@@ -249,7 +276,26 @@ class Store:
         with self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
+            self._migrate()
         self._cal: dict[str, bool] | None = None
+
+    def _migrate(self) -> None:
+        """轻量迁移：给已存在的表补新列（SQLite 的 ADD COLUMN 不会锁表）。"""
+        wanted = {
+            "paper_outcome": {
+                "mae_5d": "REAL", "mfe_5d": "REAL",
+                "basis": "TEXT", "llm_rank": "INTEGER",
+            },
+        }
+        with self._conn() as conn:
+            for table, cols in wanted.items():
+                have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                if not have:
+                    continue
+                for col, typ in cols.items():
+                    if col not in have:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            conn.commit()
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=60)
@@ -923,6 +969,260 @@ class Store:
                 "cum_ret": round((equity - 1) * 100, 4),
             })
         return {"dates": out, "latest": latest, "detail": detail}
+
+    # ── 纸上跟踪：多周期收益与归因（方案 §7）──
+
+    HORIZONS = (1, 5, 10, 20)
+    BENCHMARK = "sh.000300"
+
+    def _fees_pct(self, settings=None) -> float:
+        """往返成本（百分点）：双边佣金 + 印花税 + 双边滑点。"""
+        if settings is None:
+            from sequoia_x.core.config import get_settings
+
+            settings = get_settings()
+        return (2 * settings.commission + settings.stamp_tax + 2 * settings.slippage) * 100
+
+    def seed_paper_outcomes(self, signal_date: str, trade_date: str, rule_plan: dict,
+                            decisions: list[dict] | None = None, settings=None) -> int:
+        """为某信号日写入 rule / llm 两套跟踪行（入场状态当场判定）。
+
+        - rule 组 = 计划里的订单，**可执行口径**：开盘价必须落在买入区间内才算成交，
+          并排除一字涨停（买不进）；
+        - llm 组 = 全部候选决策（keep/watch/reject），**信号研究口径**：
+          假设按执行日开盘价买入，用来回答「LLM 保留/排除的股票后来怎么走」。
+
+        幂等：已存在且已结算过的行不覆盖收益，只更新入场信息。
+        """
+        fees = self._fees_pct(settings)
+        rows = []
+
+        def _status(sym: str, lo: float, hi: float, executable: bool):
+            with self._conn() as conn:
+                bar = conn.execute(
+                    "SELECT open, high, low, close FROM stock_daily WHERE symbol=? AND date=?",
+                    (sym, trade_date),
+                ).fetchone()
+                prev = conn.execute(
+                    "SELECT close FROM stock_daily WHERE symbol=? AND date<? "
+                    "ORDER BY date DESC LIMIT 1", (sym, trade_date),
+                ).fetchone()
+            if not bar:
+                return "no_data", None
+            op = float(bar["open"] or 0)
+            if op <= 0:
+                return "no_data", None
+            # 一字涨停：全天一个价且相对前收上涨 → 买不进
+            if bar["high"] == bar["low"] == op and prev and op > float(prev["close"]):
+                return "limit_up", op
+            if executable:
+                if hi and op > hi:
+                    return "gap_up", op
+                if lo and op < lo:
+                    return "unfilled", op
+            return "filled", op
+
+        for o in (rule_plan.get("orders") or []):
+            sym = str(o["symbol"])
+            status, px = _status(sym, float(o.get("entry_low") or 0),
+                                 float(o.get("entry_high") or 0), executable=True)
+            rows.append((signal_date, trade_date, "rule", sym, o.get("name"),
+                         "buy", "executable", o.get("score"), None, status,
+                         px if status == "filled" else None,
+                         o.get("ref_close"), fees))
+
+        for d in (decisions or []):
+            sym = str(d["symbol"])
+            status, px = _status(sym, 0.0, 0.0, executable=False)
+            rows.append((signal_date, trade_date, "llm", sym, d.get("name"),
+                         d.get("decision"), "signal", d.get("rule_score"),
+                         d.get("rank"), status,
+                         px if status == "filled" else None,
+                         d.get("ref_close"), 0.0))
+
+        if not rows:
+            return 0
+        with self._conn() as conn:
+            for r in rows:
+                conn.execute(
+                    "INSERT INTO paper_outcome (signal_date, trade_date, source, symbol, name, "
+                    "decision, basis, rule_score, llm_rank, entry_status, entry_price, ref_close, fees_pct) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(signal_date, source, symbol) DO UPDATE SET "
+                    "entry_status=excluded.entry_status, entry_price=excluded.entry_price, "
+                    "name=excluded.name, decision=excluded.decision, llm_rank=excluded.llm_rank",
+                    r,
+                )
+            conn.commit()
+        return len(rows)
+
+    def settle_paper_outcomes(self, as_of: str) -> dict:
+        """结算到 ``as_of``（只用已成熟窗口，绝不看未来）。
+
+        对每条未满 20 日跟踪的记录：算出已成熟 horizon 的净收益、同期基准超额、
+        持有期 MAE/MFE。可反复调用，`settled_horizon` 只增不减。
+        """
+        from datetime import datetime as _dt
+
+        horizons = self.HORIZONS
+        with self._conn() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM paper_outcome WHERE settled_horizon < ? AND trade_date <= ?",
+                (max(horizons), as_of),
+            )]
+        if not rows:
+            return {"settled": 0, "rows": 0}
+
+        # 基准：执行日开盘 → 各 horizon 收盘
+        with self._conn() as conn:
+            bench = [dict(r) for r in conn.execute(
+                "SELECT date, open, close FROM index_daily WHERE symbol=? AND date<=? ORDER BY date",
+                (self.BENCHMARK, as_of),
+            )]
+        bench_open = {r["date"]: float(r["open"] or 0) for r in bench}
+        bench_close = {r["date"]: float(r["close"] or 0) for r in bench}
+
+        updated = 0
+        with self._conn() as conn:
+            for rec in rows:
+                trade_date = rec["trade_date"]
+                if not trade_date:
+                    continue
+                days = self.trading_days(trade_date, as_of)
+                if not days:
+                    continue
+                matured = min(max(horizons), len(days))
+                if matured <= int(rec["settled_horizon"] or 0):
+                    continue
+                last = days[matured - 1]
+                with self._conn() as c2:
+                    bars = c2.execute(
+                        "SELECT date, high, low, close FROM stock_daily "
+                        "WHERE symbol=? AND date>=? AND date<=? ORDER BY date",
+                        (rec["symbol"], trade_date, last),
+                    ).fetchall()
+                by_date = {b["date"]: b for b in bars}
+                entry = rec["entry_price"]
+                if not entry or not by_date:
+                    conn.execute(
+                        "UPDATE paper_outcome SET settled_horizon=?, updated_at=? "
+                        "WHERE signal_date=? AND source=? AND symbol=?",
+                        (matured, _dt.now().isoformat(timespec="seconds"),
+                         rec["signal_date"], rec["source"], rec["symbol"]),
+                    )
+                    continue
+
+                fee = float(rec["fees_pct"] or 0) if rec["basis"] == "executable" else 0.0
+                b_open = bench_open.get(trade_date)
+                updates: dict[str, float] = {}
+                for k in horizons:
+                    if k > matured:
+                        break
+                    day = days[k - 1]
+                    bar = by_date.get(day)
+                    if not bar or not bar["close"]:
+                        continue
+                    ret = (float(bar["close"]) / entry - 1) * 100 - fee
+                    updates[f"ret_{k}d"] = round(ret, 3)
+                    if b_open and b_open > 0 and bench_close.get(day):
+                        bret = (bench_close[day] / b_open - 1) * 100
+                        updates[f"excess_{k}d"] = round(ret - bret, 3)
+
+                def _extremes(days_slice) -> tuple[float | None, float | None]:
+                    w = [by_date[d] for d in days_slice if d in by_date]
+                    lows = [float(b["low"]) for b in w if b["low"]]
+                    highs = [float(b["high"]) for b in w if b["high"]]
+                    return (
+                        round((min(lows) / entry - 1) * 100, 3) if lows else None,
+                        round((max(highs) / entry - 1) * 100, 3) if highs else None,
+                    )
+
+                if matured >= 5:
+                    m5, f5 = _extremes(days[:5])
+                    if m5 is not None:
+                        updates["mae_5d"] = m5
+                    if f5 is not None:
+                        updates["mfe_5d"] = f5
+                if matured >= 20:
+                    m20, f20 = _extremes(days[:20])
+                    if m20 is not None:
+                        updates["mae"] = m20
+                    if f20 is not None:
+                        updates["mfe"] = f20
+
+                updates["settled_horizon"] = matured
+                updates["updated_at"] = _dt.now().isoformat(timespec="seconds")
+                cols = ", ".join(f"{k}=?" for k in updates)
+                conn.execute(
+                    f"UPDATE paper_outcome SET {cols} WHERE signal_date=? AND source=? AND symbol=?",
+                    (*updates.values(), rec["signal_date"], rec["source"], rec["symbol"]),
+                )
+                updated += 1
+            conn.commit()
+        return {"settled": updated, "rows": len(rows)}
+
+    def decisions_for(self, as_of: str) -> list[dict]:
+        """某信号日的 LLM 候选决策（含名称/评分，供 seed 使用）。"""
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(
+                """
+                SELECT d.symbol, d.decision, d.rank, d.confidence, d.reason,
+                       p.name, p.ref_close, p.score AS rule_score
+                FROM candidate_decision d
+                JOIN candidate_pool_run r ON r.run_id = d.run_id
+                LEFT JOIN rec p ON p.as_of = r.as_of AND p.symbol = d.symbol
+                WHERE r.as_of = ?
+                ORDER BY CASE d.decision WHEN 'keep' THEN 0 WHEN 'watch' THEN 1 ELSE 2 END, d.rank
+                """,
+                (as_of,),
+            )]
+
+    def paper_outcome_stats(self, horizon: int = 5, since: str | None = None) -> dict:
+        """按 source × decision 汇总多周期表现（方案 §7.5）。"""
+        col = f"ret_{horizon}d"
+        exc = f"excess_{horizon}d"
+        where = [f"{col} IS NOT NULL"]
+        params: list = []
+        if since:
+            where.append("signal_date >= ?")
+            params.append(since)
+        mae_col, mfe_col = ("mae_5d", "mfe_5d") if horizon <= 5 else ("mae", "mfe")
+        sql = f"""
+            SELECT source, decision, COUNT(*) n,
+                   AVG({col}) avg_ret, AVG({exc}) avg_excess,
+                   SUM(CASE WHEN {col} > 0 THEN 1 ELSE 0 END) wins,
+                   AVG(CASE WHEN {col} > 0 THEN {col} END) avg_win,
+                   AVG(CASE WHEN {col} <= 0 THEN {col} END) avg_loss,
+                   AVG({mae_col}) avg_mae, AVG({mfe_col}) avg_mfe
+            FROM paper_outcome WHERE {' AND '.join(where)}
+            GROUP BY source, decision ORDER BY source, decision
+        """
+        with self._conn() as conn:
+            groups = [dict(r) for r in conn.execute(sql, params)]
+            fills = dict(conn.execute(
+                "SELECT source, "
+                "ROUND(AVG(CASE WHEN entry_status='filled' THEN 1.0 ELSE 0 END)*100, 1) "
+                "FROM paper_outcome WHERE trade_date IS NOT NULL GROUP BY source"
+            ).fetchall())
+        out = []
+        for g in groups:
+            n = int(g["n"] or 0)
+            wins = int(g["wins"] or 0)
+            avg_win = float(g["avg_win"] or 0)
+            avg_loss = float(g["avg_loss"] or 0)
+            out.append({
+                "source": g["source"], "decision": g["decision"], "n": n,
+                "avg_ret": round(float(g["avg_ret"] or 0), 3),
+                "avg_excess": round(float(g["avg_excess"] or 0), 3),
+                "win_rate": round(wins / n * 100, 1) if n else 0.0,
+                "avg_win": round(avg_win, 3),
+                "avg_loss": round(avg_loss, 3),
+                "pl_ratio": round(abs(avg_win / avg_loss), 2) if avg_loss else None,
+                "avg_mae": round(float(g["avg_mae"] or 0), 3),
+                "avg_mfe": round(float(g["avg_mfe"] or 0), 3),
+                "fill_rate": fills.get(g["source"]),
+            })
+        return {"horizon": horizon, "since": since, "groups": out}
 
     # ── 候选池与 LLM 决策持久化 ──
 

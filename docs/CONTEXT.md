@@ -86,7 +86,8 @@
        │    ① 默认按「最近已收盘交易日」= 执行日 找计划，as_of 取其前一交易日
        │    ② 拉 T+1 实际行情，按开盘价判定成交
        │    ③ 只对成交单算收益（close/open），按 source 分开写回
-       │    ④ LLM 归因 → llm_review 表
+       │    ④ 纸上跟踪：seed + settle 多周期（paper_outcome，T+1/5/10/20）
+       │    ⑤ LLM 归因 → llm_review 表
        │
        └─ 滚动回测（近 3 个月，~5 分钟）→ bt_* 表 → 看板
 
@@ -118,6 +119,8 @@
 | `recommend/planner.py` | `generate_llm_enhanced_plan()` | 用 LLM keep 结果 + Python sizing 生成计划 |
 | `recommend/planner.py` | `review_positions()` | 持仓审查（hold/reduce/close） |
 | `recommend/store.py` | `compute_daily_pnl()` | 纸上组合逐日盯市（daily_pnl） |
+| `recommend/store.py` | `seed_paper_outcomes()` / `settle_paper_outcomes()` | 多周期跟踪（paper_outcome，rule 可执行 + llm 信号研究） |
+| `recommend/store.py` | `paper_outcome_stats()` | 按 source×decision 归因（keep vs reject） |
 | `recommend/llm_ranker.py` | `LLMRanker.rank_candidates()` | **LLM 二次筛选**：keep/watch/reject + evidence + 受控 risk_flags |
 | `recommend/llm_strategy.py` | 复盘 / 持仓审查 | 旧 generate_plan 保留但 daily.py 已不用 |
 | `backtest/*` | 模拟器与自检 | T+1、一字板、停牌前向填充 |

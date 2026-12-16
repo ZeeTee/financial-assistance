@@ -113,6 +113,40 @@ def api_pnl_daily(limit: int = 60) -> JSONResponse:
     return JSONResponse(Store(st.db_path, boards_cfg=st.boards).daily_pnl_series(limit=limit))
 
 
+@app.get("/api/paper-outcomes/stats")
+def api_paper_outcome_stats(horizon: int = 5, since: str | None = None) -> JSONResponse:
+    """候选决策归因：rule / llm(keep/watch/reject) 的多周期净收益与超额。"""
+    from sequoia_x.core.config import get_settings
+    from sequoia_x.recommend.store import Store
+
+    st = get_settings()
+    if horizon not in Store.HORIZONS:
+        raise HTTPException(400, f"horizon 只能是 {list(Store.HORIZONS)}")
+    return JSONResponse(Store(st.db_path, boards_cfg=st.boards).paper_outcome_stats(
+        horizon=horizon, since=since))
+
+
+@app.get("/api/paper-outcomes")
+def api_paper_outcomes(signal_date: str | None = None, limit: int = 200) -> JSONResponse:
+    """明细：某个信号日的全部跟踪行（含未成交与被拒绝的股票）。"""
+    from sequoia_x.core.config import get_settings
+    from sequoia_x.recommend.store import Store
+
+    st = get_settings()
+    store = Store(st.db_path, boards_cfg=st.boards)
+    with store._conn() as conn:
+        if signal_date:
+            rows = conn.execute(
+                "SELECT * FROM paper_outcome WHERE signal_date=? ORDER BY source, "
+                "CASE decision WHEN 'buy' THEN 0 WHEN 'keep' THEN 1 WHEN 'watch' THEN 2 ELSE 3 END, "
+                "COALESCE(excess_5d, 0) DESC LIMIT ?", (signal_date, limit)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM paper_outcome ORDER BY signal_date DESC, source LIMIT ?",
+                (limit,)).fetchall()
+    return JSONResponse({"rows": [dict(r) for r in rows]})
+
+
 @app.get("/api/health")
 def api_health() -> JSONResponse:
     return JSONResponse({"ok": True, "db": _db()})
