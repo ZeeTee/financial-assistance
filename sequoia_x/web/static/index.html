@@ -156,6 +156,20 @@
       <div id="poStats"></div>
     </div>
     <div class="panel" style="margin-top:14px">
+      <h3>历史因子统计 <span class="note">回扫历史信号的前瞻收益，样本≥50 才可信</span></h3>
+      <div class="filters">
+        <select id="fsWindow"><option value="60">近60交易日</option><option value="120" selected>近120交易日</option><option value="250">近250交易日</option></select>
+        <select id="fsHorizon"><option value="5" selected>T+5</option><option value="10">T+10</option><option value="20">T+20</option></select>
+        <select id="fsRegime"><option value="all" selected>全部状态</option><option value="bull">bull</option><option value="weak_bull">weak_bull</option><option value="bear">bear</option><option value="deep_bear">deep_bear</option></select>
+        <span class="note" id="fsNote"></span>
+      </div>
+      <div id="fsStats"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3>研究假设 <span class="note">LLM 提出、待验证；不改交易参数</span></h3>
+      <div id="researchNotes"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
       <h3>最近复盘</h3>
       <div id="llmReviews"></div>
     </div>
@@ -192,7 +206,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     if (btn.dataset.tab === 'live') { loadLive(); loadStats(); loadPnl(); }
     if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
-    if (btn.dataset.tab === 'llm') loadPaperOutcomes();
+    if (btn.dataset.tab === 'llm') { loadPaperOutcomes(); loadFactorStats(); loadResearchNotes(); }
   };
 });
 
@@ -431,6 +445,48 @@ async function loadStats() {
     : '<div class="note">还没有结算记录（需要先运行 daily.py 若干天）</div>';
 }
 
+async function loadFactorStats() {
+  const w = $('#fsWindow').value, h = $('#fsHorizon').value, rg = $('#fsRegime').value;
+  try {
+    const d = await (await fetch(`api/factor-stats?window=${w}&horizon=${h}&regime=${rg}&min_n=1`)).json();
+    const rows = (d.rows || []).filter(r => !r.factor.includes('+'));  // 默认只看单因子/桶/状态
+    if (!rows.length) {
+      $('#fsStats').innerHTML = '<div class="note">暂无统计快照（每周回扫后生成）</div>';
+      $('#fsNote').textContent = '';
+      return;
+    }
+    $('#fsNote').textContent = `信号日截至 ${d.as_of} · 共 ${d.rows.length} 组`;
+    $('#fsStats').innerHTML = `
+      <table><thead><tr><th>因子</th><th>样本</th><th>均值收益</th><th>中位数</th><th>超额</th>
+        <th>胜率</th><th>盈亏比</th><th>MAE</th><th>95%CI</th><th>样本充足</th></tr></thead>
+      <tbody>${rows.slice(0, 40).map(r => `<tr>
+        <td>${r.factor}</td><td>${r.n}</td>
+        <td class="${cls(r.mean_ret)}">${fmtPct(r.mean_ret)}</td>
+        <td class="${cls(r.median_ret)}">${fmtPct(r.median_ret)}</td>
+        <td class="${cls(r.mean_excess)}">${fmtPct(r.mean_excess)}</td>
+        <td>${r.win_rate}%</td><td>${r.pl_ratio ?? '—'}</td>
+        <td class="neg">${fmtPct(r.mae_mean)}</td>
+        <td class="note">[${fmtPct(r.ci95[0])}, ${fmtPct(r.ci95[1])}]</td>
+        <td>${r.low_sample ? '<span class="note">不足</span>' : '✓'}</td>
+      </tr>`).join('')}</tbody></table>`;
+  } catch (e) { $('#fsStats').innerHTML = `<div class="note">加载失败：${e}</div>`; }
+}
+
+async function loadResearchNotes() {
+  try {
+    const d = await (await fetch('api/research-notes?limit=6')).json();
+    const notes = d.notes || [];
+    if (!notes.length) { $('#researchNotes').innerHTML = '<div class="note">暂无研究假设</div>'; return; }
+    $('#researchNotes').innerHTML = notes.map(n => `
+      <div class="panel" style="margin:8px 0">
+        <b>${n.note_id}</b> <span class="note">${n.as_of} · ${n.status}</span>
+        <div style="margin:6px 0">${n.hypothesis}</div>
+        <div class="note">证据：${n.evidence}</div>
+        <div class="note">验证：${n.validation_plan}</div>
+      </div>`).join('');
+  } catch (e) { $('#researchNotes').innerHTML = `<div class="note">加载失败：${e}</div>`; }
+}
+
 async function loadPaperOutcomes() {
   const h = $('#poHorizon') ? $('#poHorizon').value : '5';
   try {
@@ -509,6 +565,7 @@ async function loadPnl() {
 
 $('#btnRefresh').onclick = loadTrades;
 if ($('#poHorizon')) $('#poHorizon').onchange = loadPaperOutcomes;
+['fsWindow','fsHorizon','fsRegime'].forEach(id => { if ($('#'+id)) $('#'+id).onchange = loadFactorStats; });
 $('#btnCsv').onclick = () => {
   const rows = window._tradeRows || [];
   const head = Object.keys(rows[0] || {});

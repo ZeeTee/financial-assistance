@@ -147,6 +147,46 @@ def api_paper_outcomes(signal_date: str | None = None, limit: int = 200) -> JSON
     return JSONResponse({"rows": [dict(r) for r in rows]})
 
 
+@app.get("/api/factor-stats")
+def api_factor_stats(window: int = 120, horizon: int = 5, regime: str = "all",
+                     min_n: int = 0) -> JSONResponse:
+    """历史因子统计快照（单因子/交集/数量桶/状态条件）。"""
+    import json as _json
+
+    from sequoia_x.core.config import get_settings
+    from sequoia_x.recommend.store import Store
+
+    st = get_settings()
+    store = Store(st.db_path, boards_cfg=st.boards)
+    with store._conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(as_of) FROM factor_stat_snapshot WHERE window=? AND horizon=?",
+            (window, horizon)).fetchone()
+        as_of = row[0] if row else None
+        if not as_of:
+            return JSONResponse({"as_of": None, "window": window, "horizon": horizon, "rows": []})
+        rows = conn.execute(
+            "SELECT factor, regime, sample_count, metrics_json FROM factor_stat_snapshot "
+            "WHERE as_of=? AND window=? AND horizon=? AND regime=? AND sample_count>=? "
+            "ORDER BY sample_count DESC", (as_of, window, horizon, regime, min_n)).fetchall()
+    out = []
+    for r in rows:
+        m = _json.loads(r["metrics_json"])
+        out.append({"factor": r["factor"], "regime": r["regime"], "n": r["sample_count"], **m})
+    return JSONResponse({"as_of": as_of, "window": window, "horizon": horizon, "rows": out})
+
+
+@app.get("/api/research-notes")
+def api_research_notes(limit: int = 9) -> JSONResponse:
+    from sequoia_x.core.config import get_settings
+    from sequoia_x.recommend import research
+    from sequoia_x.recommend.store import Store
+
+    st = get_settings()
+    store = Store(st.db_path, boards_cfg=st.boards)
+    return JSONResponse({"notes": research.latest_research_notes(store, limit=limit)})
+
+
 @app.get("/api/health")
 def api_health() -> JSONResponse:
     return JSONResponse({"ok": True, "db": _db()})

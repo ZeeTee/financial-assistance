@@ -178,9 +178,11 @@ def main() -> int:
             ranking = None
             try:
                 ranker = LLMRanker(timeout=settings.llm_timeout_seconds)
+                from sequoia_x.recommend import factor_analytics as fa
+                factor_summary = fa.latest_factor_summary(store, horizon=5, window=120)
                 ranking = ranker.rank_candidates(
                     pool.to_payload(), pool.market_state,
-                    factor_stats={}, positions=existing_positions,
+                    factor_stats=factor_summary, positions=existing_positions,
                 )
                 log(f"LLM 筛选完成：keep {len(ranking.kept)} / "
                     f"watch {sum(1 for d in ranking.decisions.values() if d.decision == 'watch')} / "

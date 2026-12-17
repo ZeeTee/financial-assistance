@@ -208,6 +208,47 @@ CREATE TABLE IF NOT EXISTS paper_outcome (
 );
 CREATE INDEX IF NOT EXISTS idx_paper_outcome_trade ON paper_outcome(trade_date);
 CREATE INDEX IF NOT EXISTS idx_paper_outcome_group ON paper_outcome(source, decision);
+
+-- 历史信号回扫（方案 §8.3/§8.4）：大样本因子统计的基础
+CREATE TABLE IF NOT EXISTS signal_scan (
+    signal_date TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    signal_mask INTEGER NOT NULL,   -- 位掩码：单因子/交集/数量分组可向量化
+    strategies TEXT,                -- json 列表，便于人读
+    n_signals INTEGER,
+    regime TEXT,
+    ref_close REAL,
+    ret_5d REAL, ret_10d REAL, ret_20d REAL,
+    excess_5d REAL, excess_10d REAL, excess_20d REAL,
+    mae_5d REAL,
+    settled_horizon INTEGER DEFAULT 0,
+    PRIMARY KEY (signal_date, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_signal_scan_date ON signal_scan(signal_date);
+
+-- 因子统计快照（方案 §10.1 factor_stat_snapshot）
+CREATE TABLE IF NOT EXISTS factor_stat_snapshot (
+    as_of TEXT NOT NULL,
+    window INTEGER NOT NULL,
+    horizon INTEGER NOT NULL,
+    factor TEXT NOT NULL,
+    regime TEXT DEFAULT 'all',
+    sample_count INTEGER,
+    metrics_json TEXT,
+    created_at TEXT,
+    PRIMARY KEY (as_of, window, horizon, factor)
+);
+
+-- LLM 研究假设（方案 §8.6 / §10.1 strategy_research_note）
+CREATE TABLE IF NOT EXISTS strategy_research_note (
+    note_id TEXT PRIMARY KEY,       -- HYP-YYYYMMDD-NNN
+    as_of TEXT,
+    hypothesis TEXT,
+    evidence TEXT,
+    validation_plan TEXT,
+    status TEXT DEFAULT 'proposed',
+    created_at TEXT
+);
 """
 
 

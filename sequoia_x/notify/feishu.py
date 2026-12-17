@@ -338,3 +338,46 @@ class FeishuNotifier:
                 logger.info("飞书收盘播报成功 {} {:+.2f}% 持仓{}".format(trade_date, day_ret, n))
         except requests.RequestException as exc:
             logger.error("飞书收盘播报异常：{}".format(exc))
+
+    def send_research_notes(self, as_of, hypotheses, headline, market=None):
+        """每周研究周报：因子统计头条 + LLM 可验证假设。"""
+        url = self.settings.get_webhook_url("recommend")
+        market = market or {}
+        lines = ["**\U0001f52c 因子统计（近120交易日 · T+5 · 样本≥50）**"]
+        if headline:
+            lines.append("\n".join(
+                "{}：n={} 均值{:+.2f}% 超额{:+.2f}% 胜率{:.0f}%".format(
+                    k, v["n"], v["mean_ret"], v["mean_excess"], v["win_rate"])
+                for k, v in headline))
+        else:
+            lines.append("暂无样本达标的因子（回扫进行中）")
+        if market.get("regime"):
+            lines.append("**\U0001f321 市场**：{}（建议仓位 {:.0f}%）".format(
+                market["regime"], float(market.get("max_exposure_pct") or 0)))
+        lines.append("**\U0001f4a1 本周研究假设（≤3，待验证）**")
+        if hypotheses:
+            for h in hypotheses:
+                lines.append("**{}** {}\n证据：{}\n验证：{}".format(
+                    h["note_id"], h["hypothesis"], h["evidence"], h["validation_plan"]))
+        else:
+            lines.append("本周无新假设（LLM 未产出或降级）")
+        lines.append("<font color='grey'>{} 研究周报 · 假设不改交易参数，验证通过才考虑上线</font>".format(as_of))
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {"title": {"tag": "plain_text",
+                                     "content": "\U0001f9ea 策略研究周报 | {}".format(as_of)},
+                           "template": "blue"},
+                "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": x}} for x in lines],
+            },
+        }
+        try:
+            resp = requests.post(url, data=json.dumps(payload),
+                                 headers={"Content-Type": "application/json"}, timeout=10)
+            rj = resp.json()
+            if resp.status_code != 200 or rj.get("code") != 0:
+                logger.error("飞书研究周报失败 HTTP={} resp={}".format(resp.status_code, resp.text))
+            else:
+                logger.info("飞书研究周报成功 {} 假设{}条".format(as_of, len(hypotheses)))
+        except requests.RequestException as exc:
+            logger.error("飞书研究周报异常：{}".format(exc))

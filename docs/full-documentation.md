@@ -169,6 +169,9 @@ web/static/index.html   ← 单页看板（ECharts）
 | `paper_tracking` | 0 | 规则 vs LLM 纸上跟踪（T+1 单日） |
 | `paper_outcome` | — | **多周期跟踪**：rule/llm 两套 × T+1/5/10/20 + 超额 + MAE/MFE |
 | `candidate_pool_run` / `candidate_decision` | — | 候选池快照 + LLM 逐票决策（keep/watch/reject） |
+| `signal_scan` | — | **历史信号回扫**：命中位掩码 + T+5/10/20 前瞻收益（大样本） |
+| `factor_stat_snapshot` | — | 因子统计快照（窗口×horizon×因子×状态） |
+| `strategy_research_note` | — | LLM 研究假设（HYP-日期-序号，待验证） |
 | `bt_run/trade/equity/plan` | 25/1985/4726/4726 | 回测数据 |
 
 ### 3.3 数据口径
@@ -517,6 +520,29 @@ evening_review.py
 
 看板「🤖 LLM」tab 有「候选决策归因」表，可切换 T+1/5/10/20。
 
+### 7.6 历史因子统计与每周研究（`factor_analytics` / `research`，阶段 3）
+
+优化方案 §8：**Python 算确定性统计，LLM 只解释**。 persisted 的 rec/paper_outcome 样本太薄
+（每组达不到 50），所以用 `signal_scan` **回扫历史信号**提供大样本：
+
+- `scan_signal_outcomes()`：对过去 N 个交易日重算信号命中，用引擎内存行情算前瞻收益
+  （T+5/10/20 + 同期超额 + 5日MAE）。信号组合存**位掩码**，单因子/双因子交集/数量桶可向量化的分组。
+  只有 horizon 已成熟（pos+k <= as_of）才写收益；逐日提交，中断不丢数据。
+- `settle_signal_scan()`：补结算近期未成熟行。
+- `calculate_factor_stats()`：按 窗口(60/120/250) × horizon × 因子 分组，输出
+  样本数/均值/中位数/胜率/超额/盈亏比/MAE/95%置信区间/`low_sample`(n<50)。
+  因子维度：单信号、双信号交集、信号数量桶(1/2/≥3)、市场状态、单信号×状态。
+- `save_factor_snapshot()` / `latest_factor_summary()`：落库 + 给每日 LLM 排序的紧凑摘要
+  （只取样本达标的分组）。`daily.py` 已把真实摘要传入 `rank_candidates(factor_stats=...)`。
+- `research.analyze_factor_performance()`：LLM 读统计提**≤3 条可验证假设**
+  （statement/evidence/validation_plan），Python 校验编号 `HYP-YYYYMMDD-NNN` 落
+  `strategy_research_note`。**假设不改交易参数**，验证通过才考虑上线。
+
+**每周任务** `scripts/weekly_research.py`（cron 周六 10:00）：增量回扫 → 统计 → LLM 假设 → 飞书周报。
+首次回扫 250 天约 17 分钟；之后每周只扫新增交易日（秒级）。LLM 失败时统计仍落库（降级不阻塞）。
+
+看板「🤖 LLM」tab 新增「历史因子统计」（窗口/horizon/状态可切换）与「研究假设」两个面板。
+
 ---
 
 ## 8. 看板与 API
@@ -546,6 +572,8 @@ evening_review.py
 | `GET /api/paper-tracking/stats` | 规则 vs LLM 对比统计 |
 | `GET /api/paper-outcomes/stats?horizon=5&since=` | 候选决策归因（rule / keep / watch / reject） |
 | `GET /api/paper-outcomes?signal_date=&limit=` | 多周期跟踪明细（含未成交与被拒绝的股票） |
+| `GET /api/factor-stats?window=&horizon=&regime=&min_n=` | 历史因子统计快照 |
+| `GET /api/research-notes?limit=` | LLM 研究假设列表 |
 | `GET /api/pnl/daily?limit=N` | 纸上组合逐日盯市收益（含累计 + 最新持仓明细） |
 | `GET /api/health` | 健康检查 |
 
@@ -676,7 +704,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nightly.timer
 
 **cron**：
 ```cron
-0 1 * * * /path/to/scripts/nightly.sh >> log/cron.log 2>&1
+0 1 * * *   /path/to/scripts/nightly.sh        >> log/cron.log 2>&1        # 每日计划+复盘+回测
+30 20 * * * /path/to/scripts/close_settle.sh   >> log/cron_close.log 2>&1  # 收盘结算+空仓播报
+0 10 * * 6  /path/to/scripts/weekly_research.sh>> log/cron_research.log 2>&1 # 每周因子研究
 ```
 
 ### 9.3 看板服务
