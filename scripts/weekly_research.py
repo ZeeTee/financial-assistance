@@ -59,6 +59,16 @@ def main() -> int:
     saved = fa.save_factor_snapshot(store, as_of, stats)
     print(f"[research] 因子统计 {saved} 组已落库", flush=True)
 
+    # 评分加减分项验证（优化方案 §9.1）：每周刷新一次
+    try:
+        from sequoia_x.strategy import score_factors as sf
+
+        srows = sf.compute_score_factor_stats(store, as_of)
+        sf.save_score_factor_stats(store, as_of, srows)
+        print(f"[research] 评分项验证 {len(srows)} 行已落库", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[research] 评分项验证失败：{exc}", flush=True)
+
     summary = fa.latest_factor_summary(store, horizon=5, window=120)
     idx = store.load_index(start=(date.fromisoformat(as_of) - timedelta(days=200)).isoformat())
     market = regime.market_state(idx, pd.DataFrame(), as_of,

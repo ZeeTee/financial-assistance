@@ -178,6 +178,7 @@ web/static/index.html   ← 单页看板（ECharts）
 | `strategy_experiments` / `strategy_experiment_metrics` | — | 实验主表与指标（A/B/delta） |
 | `strategy_contribution` | — | 四层贡献结果 |
 | `signal_universe` | — | 全市场逐日快照（IC/RankIC 需要非命中对照） |
+| `score_factor_stat` | — | **评分加减分项验证**：分桶收益 + 每条规则的 lift/判定 |
 | `bt_run/trade/equity/plan` | 25/1985/4726/4726 | 回测数据 |
 
 ### 3.3 数据口径
@@ -614,6 +615,8 @@ validated / rejected / inconclusive，结果存 `validation_json`。**绝不自�
 | `GET /api/experiments/{id}/report` | Markdown 报告 |
 | `POST /api/experiments/{id}/cancel` | 取消（运行中不可取消） |
 | `POST /api/experiments/parameter-search` | 参数实验 |
+| `GET /api/score-factors?window=&horizon=` | 评分加减分项验证结果 |
+| `POST /api/score-factors/refresh` | 重算评分项验证 |
 | `GET /api/pnl/daily?limit=N` | 纸上组合逐日盯市收益（含累计 + 最新持仓明细） |
 | `GET /api/health` | 健康检查 |
 
@@ -892,10 +895,61 @@ sudo systemctl enable --now sequoia-dashboard
 | 增量选股价值 | 新增 21 只 / 被替换 20 只，新增均值 -1.77% vs 被替换 -0.37%，**替换 alpha -1.40%** |
 
 结论：该策略在本区间**没有组合增量价值**（负替换 alpha、回撤恶化），
-按准入规则不应进入 PAPER。这正是平台要回答的问题——单策略"能选出股票"
+按准入规则不应进入 PAPER。
+
+带样本外验证的实测（同区间，默认参数）：全区间 -6.04%（64 笔）、
+IS -4.84%、OOS -3.36%、成本×2 -7.12%、滚动三段 -1.83%/-0.90%/+0.59%——
+收益在样本外与压力测试下方向一致为负，不是单窗口偶然。这正是平台要回答的问题——单策略"能选出股票"
 不等于"加入后系统变好"。
 
-### 10.5.8 测试与边界
+### 10.5.8 评分加减分项验证（优化方案 §9）
+
+`score_frame` 里有 8 条加减分逻辑，此前从未被验证过。`strategy/score_factors.py`
+在全市场样本上逐条检验（特征已随回扫写入 `signal_universe`）：
+
+- **分桶收益**：距60日高点、量比、成交额、20日涨幅、10日振幅、ATR占比，
+  按交易日等权聚合 T+5 超额与胜率，并算日度 Rank IC；
+- **规则效果**：每条规则「命中 vs 未命中」的超额差（lift）；
+- **判定**：方向与权重一致且 lift ≥0.15pp → 保留；方向相反 → 标记；|lift|<0.05 → 无信息（可删）。
+
+看板「🧪 策略研究」有「评分项验证」面板（可切换窗口/周期、一键重算），
+CLI：`.venv/bin/python scripts/score_factor_check.py --window 120 --horizon 5`；
+每周研究任务会自动刷新一份快照。
+
+**实测（截至 2026-12-16，近 120 交易日，T+5 超额）**：
+
+| 规则 | 权重 | 命中占比 | 应用−未应用 | 判定 |
+|---|---:|---:|---:|---|
+| 贴近60日高点 | +0.3 | 4.8% | **-0.35pp** | 方向相反 |
+| 靠近60日高点 | +0.1 | 18.5% | **-0.39pp** | 方向相反 |
+| 温和放量 | +0.2 | 10.1% | **-0.33pp** | 方向相反 |
+| 成交额≥2亿 | +0.2 | 35.8% | **-0.36pp** | 方向相反 |
+| 20日上涨 | +0.1 | 38.2% | **-0.38pp** | 方向相反 |
+| 20日涨>40% | -0.3 | 0.9% | -2.20pp | 保留 |
+| 振幅>15% | -0.2 | 39.4% | -0.15pp | 保留 |
+| 股价<2元 | -0.5 | ≈0% | -0.02pp | 无信息 |
+
+近 250 日复核：放量、成交额、20日上涨三条**仍为负**（-0.56/-0.50/-0.34pp），
+贴近高点转为无信息，说明前三条在该样本内较稳健。
+
+口径与限制：本区间以 deep_bear 为主，未按市场状态拆分；单一样本窗口不足以直接改生产权重。
+按任务书 §22.5，**不允许据此直接调整生产打分**——需走「假设 → 样本外验证 → 人工确认」流程。
+
+### 10.5.9 实验自动包含样本外与压力测试
+
+`ExperimentManager.run` 对 single/incremental/ablation/weight 类型会自动追加：
+
+| 项 | 内容 |
+|---|---|
+| IS / OOS | 时间顺序 6:4 切分，分别回测 |
+| 滚动窗口 | 等分 3 段独立回测 |
+| 成本压力 | 滑点×2 + 佣金×2 重跑 |
+
+结果写入 `strategy_experiment_metrics`（portfolio_name = `is`/`oos`/`rolling_1..3`/`cost_stress`），
+并出现在报告「稳定性与压力」章节。代价是同一次实验多跑 6 次回测；
+可用 `params: {"validation": false}` 关闭，或用 `params: {"rolling_n": 2}` 减少滚动段数。
+
+### 10.5.10 测试与边界
 
 - 测试：`tests/test_strategy_core.py`（接口/状态机/参数）、`test_experiments_unit.py`
   （指标/网格/切分/报告/落库）、`test_strategy_api.py`（API 与状态流转）。

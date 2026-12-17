@@ -28,6 +28,8 @@ from sequoia_x.recommend.signals import SignalEngine
 from . import analytics
 
 EXPERIMENT_TYPES = ("single", "incremental", "ablation", "weight", "parameter")
+# 实验级选项，不属于策略参数（避免传给 validate_params 报未知参数）
+RESERVED_PARAMS = {"validation", "rolling_n", "ranges", "max_combos"}
 
 
 def _all_strategy_ids(extra: list[str] | None = None) -> list[str]:
@@ -324,8 +326,12 @@ class ExperimentManager:
             research = get_research_strategy(spec.strategy_id) if spec.strategy_id else None
             engine = self.engine(spec.start, [research] if research else None)
             if research:
-                # 参数真正参与计算（只对本次实验生效，不改生产）
-                engine.strategy_params[research.strategy_id] = spec.params
+                # 参数真正参与计算（只对本次实验生效，不改生产）；
+                # validation/rolling_n 等是实验选项，不能传给策略参数校验
+                from .experiments import RESERVED_PARAMS
+
+                engine.strategy_params[research.strategy_id] = {
+                    k: v for k, v in spec.params.items() if k not in RESERVED_PARAMS}
             runner = ExperimentRunner(self.store, engine, self.settings,
                                       spec.start, spec.end, spec.initial_cash)
             if spec.experiment_type == "single":
@@ -339,6 +345,24 @@ class ExperimentManager:
             else:
                 from .parameter_search import run_parameter_search
                 result = run_parameter_search(runner, spec)
+            # 阶段5：IS/OOS + 滚动窗口 + 费用压力（参数实验已在每个组合内做 IS/OOS）
+            if (spec.experiment_type in ("single", "incremental", "ablation", "weight")
+                    and spec.params.get("validation", True)):
+                from . import validation as _val
+
+                if spec.experiment_type == "single":
+                    v_strats, v_weights = [spec.strategy_id], None
+                elif spec.experiment_type == "weight":
+                    v_strats, v_weights = spec.baseline_strategies, spec.weights
+                else:
+                    v_strats = result.get("experiment_strategies") or spec.baseline_strategies
+                    v_weights = None
+                try:
+                    result["validation"] = _val.run_validation(
+                        runner, v_strats, v_weights,
+                        rolling_n=int(spec.params.get("rolling_n", 3)))
+                except Exception as exc:  # noqa: BLE001
+                    result["validation"] = {"error": str(exc)}
             self._persist(exp_id, spec, result)
             from .report import write_report
             path = write_report(self.store, exp_id, spec, result)
@@ -387,6 +411,15 @@ class ExperimentManager:
                 for k, v in (result.get("comparison", {}).get("metrics") or {}).items():
                     if isinstance(v.get("delta"), (int, float)):
                         rows.append((exp_id, "delta", k, float(v["delta"])))
+            val = result.get("validation") or {}
+            for name in ("is", "oos", "cost_stress"):
+                for k, v in (val.get(name) or {}).items():
+                    if isinstance(v, (int, float)):
+                        rows.append((exp_id, name, k, float(v)))
+            for i, rs in enumerate(val.get("rolling") or [], 1):
+                for k, v in (rs or {}).items():
+                    if isinstance(v, (int, float)):
+                        rows.append((exp_id, f"rolling_{i}", k, float(v)))
             conn.executemany(
                 "INSERT INTO strategy_experiment_metrics (experiment_id, portfolio_name, "
                 "metric_name, metric_value) VALUES (?,?,?,?)", rows)

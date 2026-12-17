@@ -195,6 +195,20 @@
     </div>
 
     <div class="panel" style="margin-top:14px">
+      <h3>评分项验证 <span class="note">8 条加减分规则是否真的有预测力（按交易日等权，未来超额）</span></h3>
+      <div class="filters">
+        <select id="sfWindow"><option value="60">近60日</option>
+          <option value="120" selected>近120日</option><option value="250">近250日</option></select>
+        <select id="sfHorizon"><option value="5" selected>T+5</option>
+          <option value="10">T+10</option><option value="20">T+20</option></select>
+        <button id="sfRefresh">重算</button>
+        <span class="note" id="sfNote"></span>
+      </div>
+      <div id="sfRules"></div>
+      <details style="margin-top:8px"><summary class="note">特征分桶明细</summary><div id="sfFactors"></div></details>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
       <h3>新建实验 <span class="note">统一成交模型与成本；结果只作建议，不改生产</span></h3>
       <div class="filters">
         <select id="expType"><option value="single">单策略回测</option>
@@ -255,7 +269,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
     if (btn.dataset.tab === 'llm') { loadPaperOutcomes(); loadFactorStats(); loadResearchNotes(); loadOos(); }
-    if (btn.dataset.tab === 'research') { loadStrategies(); loadExperiments(); }
+    if (btn.dataset.tab === 'research') { loadStrategies(); loadExperiments(); loadScoreFactors(); }
   };
 });
 
@@ -559,6 +573,46 @@ async function loadResearchNotes() {
   } catch (e) { $('#researchNotes').innerHTML = `<div class="note">加载失败：${e}</div>`; }
 }
 
+async function loadScoreFactors() {
+  const w = $('#sfWindow').value, h = $('#sfHorizon').value;
+  try {
+    const d = await (await fetch(`api/score-factors?window=${w}&horizon=${h}`)).json();
+    if (!d.as_of) {
+      $('#sfRules').innerHTML = '<div class="note">还没有快照：点「重算」或等每周任务</div>';
+      $('#sfFactors').innerHTML = '';
+      $('#sfNote').textContent = '';
+      return;
+    }
+    $('#sfNote').textContent = `${d.as_of} · 近${d.window}交易日 · T+${d.horizon}`;
+    const vcls = v => v === '保留' ? 'pos' : (/相反|可删/.test(v) ? 'neg' : 'note');
+    $('#sfRules').innerHTML = `<table><thead><tr>
+      <th>规则</th><th>权重</th><th>命中占比</th><th>应用 vs 未应用（超额）</th><th>判定</th>
+    </tr></thead><tbody>${(d.rules || []).map(r => `<tr>
+      <td>${r.key}</td><td>${(r.weight > 0 ? '+' : '') + r.weight}</td>
+      <td>${r.share == null ? '—' : r.share + '%'}</td>
+      <td class="${cls(r.mean_excess)}">${r.mean_excess == null ? '—' : fmtPct(r.mean_excess)}</td>
+      <td class="${vcls(r.verdict)}">${r.verdict}</td></tr>`).join('')}</tbody></table>`;
+    const groups = {};
+    (d.factors || []).forEach(r => { (groups[r.factor] ||= []).push(r); });
+    $('#sfFactors').innerHTML = Object.entries(groups).map(([f, rows]) => `
+      <div style="margin:6px 0"><b>${f}</b> <span class="note">IC=${rows[0].ic} · ${rows[0].verdict}</span>
+      <table><thead><tr><th>分桶</th><th>样本</th><th>均值超额</th><th>胜率</th></tr></thead>
+      <tbody>${rows.map(r => `<tr><td>${r.bucket}</td><td>${r.n}</td>
+        <td class="${cls(r.mean_excess)}">${fmtPct(r.mean_excess)}</td><td>${r.win_rate}%</td></tr>`).join('')}
+      </tbody></table></div>`).join('');
+  } catch (e) { $('#sfRules').innerHTML = `<div class="note">加载失败：${e}</div>`; }
+}
+
+async function refreshScoreFactors() {
+  $('#sfNote').textContent = '计算中（约数秒）…';
+  const r = await fetch('api/score-factors/refresh', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({window: +$('#sfWindow').value, horizon: +$('#sfHorizon').value})});
+  const d = await r.json();
+  $('#sfNote').textContent = r.ok ? `已重算 ${d.rows} 行` : (d.detail || '失败');
+  loadScoreFactors();
+}
+
 async function loadStrategies() {
   const st = $('#stStatusFilter').value, kw = $('#stKeyword').value;
   try {
@@ -744,6 +798,8 @@ $('#btnRefresh').onclick = loadTrades;
 if ($('#poHorizon')) $('#poHorizon').onchange = loadPaperOutcomes;
 $('#stReload').onclick = loadStrategies; $('#expReload').onclick = loadExperiments;
 $('#stStatusFilter').onchange = loadStrategies; $('#expCreate').onclick = createExperiment;
+['sfWindow','sfHorizon'].forEach(id => { if ($('#'+id)) $('#'+id).onchange = loadScoreFactors; });
+if ($('#sfRefresh')) $('#sfRefresh').onclick = refreshScoreFactors;
 ['fsWindow','fsHorizon','fsRegime'].forEach(id => { if ($('#'+id)) $('#'+id).onchange = loadFactorStats; });
 $('#btnCsv').onclick = () => {
   const rows = window._tradeRows || [];

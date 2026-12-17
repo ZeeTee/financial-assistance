@@ -13,11 +13,13 @@
 | `sequoia_x/strategy/analytics.py` | 新增 | IC/RankIC/IC_IR/命中对比/分 regime/分月/Jaccard/组合指标/compare |
 | `sequoia_x/strategy/experiments.py` | 新增 | `ExperimentSpec`、`ExperimentRunner`、`ExperimentManager`、四层贡献、落库 |
 | `sequoia_x/strategy/parameter_search.py` | 新增 | 参数网格（上限）、IS/OOS、邻域稳定性 |
+| `sequoia_x/strategy/score_factors.py` | 新增 | 评分加减分项验证（分桶收益 + 规则 lift/判定） |
 | `sequoia_x/strategy/validation.py` | 新增 | 时间切分、滚动窗口、费用×2 压力 |
 | `sequoia_x/strategy/report.py` | 新增 | Markdown 报告与产物落盘 |
 | `sequoia_x/strategy/__init__.py` | 新增 | 包导出 |
 | `scripts/strategy_experiment.py` | 新增 | CLI：创建+运行五类实验 |
 | `scripts/run_experiment.py` | 新增 | 执行已创建实验（API 后台调用） |
+| `scripts/score_factor_check.py` | 新增 | CLI：评分项验证并打印 |
 | `sequoia_x/recommend/store.py` | 修改 | 新增 7 张表 + `signal_universe`；迁移补 `ref_close` |
 | `sequoia_x/recommend/factor_analytics.py` | 修改 | 回扫同时写全市场快照；`settle_signal_universe` |
 | `sequoia_x/recommend/_signal_engine.py` | 修改 | 研究策略注入（`extra_strategies` / `strategy_params`），生产默认空 |

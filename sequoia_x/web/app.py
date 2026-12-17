@@ -406,6 +406,32 @@ def api_parameter_search(payload: dict = Body(...)) -> JSONResponse:
     return JSONResponse({"experiment_id": exp_id, "status": "PENDING"})
 
 
+@app.get("/api/score-factors")
+def api_score_factors(window: int = 120, horizon: int = 5) -> JSONResponse:
+    """评分加减分项验证：分桶收益 + 每条规则的应用/未应用差额。"""
+    from sequoia_x.recommend.store import Store
+    from sequoia_x.strategy import score_factors as sf
+
+    st = get_settings()
+    return JSONResponse(sf.latest_score_factor_stats(
+        Store(st.db_path, boards_cfg=st.boards), window=window, horizon=horizon))
+
+
+@app.post("/api/score-factors/refresh")
+def api_score_factors_refresh(payload: dict = Body(default={})) -> JSONResponse:
+    from sequoia_x.recommend.store import Store
+    from sequoia_x.strategy import score_factors as sf
+
+    st = get_settings()
+    store = Store(st.db_path, boards_cfg=st.boards)
+    as_of = payload.get("as_of") or store.last_completed_trading_day()
+    window = int(payload.get("window") or 120)
+    horizon = int(payload.get("horizon") or 5)
+    stats = sf.compute_score_factor_stats(store, as_of, windows=(window,), horizon=horizon)
+    sf.save_score_factor_stats(store, as_of, stats)
+    return JSONResponse({"as_of": as_of, "rows": len(stats)})
+
+
 @app.get("/api/health")
 def api_health() -> JSONResponse:
     return JSONResponse({"ok": True, "db": _db()})

@@ -51,6 +51,25 @@ def _standalone_section(s: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _validation_section(val: dict | None) -> str:
+    if not val:
+        return ""
+    if val.get("error"):
+        return f"## 稳定性与压力\n\n生成失败：{val['error']}\n"
+    lines = ["## 稳定性与压力", "",
+             "| 区间 | 收益 | 回撤 | 夏普 |", "|---|---:|---:|---:|"]
+    for name, s in (("IS（样本内）", val.get("is")), ("OOS（样本外）", val.get("oos")),
+                    ("成本×2", val.get("cost_stress"))):
+        if s:
+            lines.append(f"| {name} | {_fmt(s.get('total_return_pct'), True)} | "
+                         f"{_fmt(s.get('max_drawdown_pct'), True)} | {_fmt(s.get('sharpe'))} |")
+    for i, s in enumerate(val.get("rolling") or [], 1):
+        if s:
+            lines.append(f"| 滚动{i} | {_fmt(s.get('total_return_pct'), True)} | "
+                         f"{_fmt(s.get('max_drawdown_pct'), True)} | {_fmt(s.get('sharpe'))} |")
+    return "\n".join(lines) + "\n"
+
+
 def build_markdown(exp: dict, spec, result: dict) -> str:
     t = result.get("type")
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -77,6 +96,8 @@ def build_markdown(exp: dict, spec, result: dict) -> str:
         body.append("| 指标 | 值 |\n|---|---:|\n" + "\n".join(
             f"| {k} | {_fmt(v, k.endswith('_pct'))} |"
             for k, v in p.items() if isinstance(v, (int, float))))
+        body.append("")
+        body.append(_validation_section(result.get("validation")))
     else:
         cmp_ = result.get("comparison") or {}
         rows = [(k, v.get("baseline"), v.get("experiment"), v.get("delta"))
@@ -107,19 +128,7 @@ def build_markdown(exp: dict, spec, result: dict) -> str:
                 body.append(f"| {p['a']} | {p['b']} | {p['a_n']} | {p['b_n']} | {p['both']} | "
                             f"{_fmt(p['jaccard'])} | {_fmt(p['p_b_given_a'])} |")
             body.append("")
-        val = result.get("validation")
-        if val:
-            body.append("## 5. 稳定性与压力\n")
-            body.append("| 区间 | 收益 | 回撤 | 夏普 |\n|---|---:|---:|---:|")
-            for name, s in (("IS", val.get("is")), ("OOS", val.get("oos")),
-                            ("成本×2", val.get("cost_stress"))):
-                if s:
-                    body.append(f"| {name} | {_fmt(s.get('total_return_pct'), True)} | "
-                                f"{_fmt(s.get('max_drawdown_pct'), True)} | {_fmt(s.get('sharpe'))} |")
-            for i, s in enumerate(val.get("rolling") or [], 1):
-                body.append(f"| 滚动{i} | {_fmt(s.get('total_return_pct'), True)} | "
-                            f"{_fmt(s.get('max_drawdown_pct'), True)} | {_fmt(s.get('sharpe'))} |")
-            body.append("")
+        body.append(_validation_section(result.get("validation")))
         if t == "parameter":
             body.append("## 6. 参数实验\n")
             body.append("| 参数 | 全区间收益 | IS | OOS | OOS 回撤 | OOS 夏普 | 邻域差 |\n"

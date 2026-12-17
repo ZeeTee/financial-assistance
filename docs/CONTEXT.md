@@ -127,6 +127,7 @@
 | `strategy/core.py` | `StrategyRegistry` / `bootstrap_registry` | 策略统一接口/状态机/参数版本（生产仍读 settings） |
 | `strategy/experiments.py` | `ExperimentManager` / `ExperimentRunner` | 四类实验 + 四层贡献（复用 Simulator） |
 | `strategy/parameter_search.py` / `validation.py` / `report.py` | 参数网格 / IS-OOS 切分 / Markdown 报告 |
+| `strategy/score_factors.py` | `compute_score_factor_stats()` | 评分加减分项逐项验证（分桶+规则 lift） |
 | `recommend/llm_ranker.py` | `LLMRanker.rank_candidates()` | **LLM 二次筛选**：keep/watch/reject + evidence + 受控 risk_flags |
 | `recommend/llm_strategy.py` | 复盘 / 持仓审查 | 旧 generate_plan 保留但 daily.py 已不用 |
 | `backtest/*` | 模拟器与自检 | T+1、一字板、停牌前向填充 |

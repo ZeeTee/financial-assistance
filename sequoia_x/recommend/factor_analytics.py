@@ -93,6 +93,23 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
                 continue
             syms = (frame["symbol"].astype(str) if "symbol" in frame.columns
                     else frame.index.astype(str)).to_numpy()
+            # 评分项验证所需的原始特征（与 score_frame 的加减分口径一致）
+            def _col(name):
+                return (frame[name].to_numpy(dtype=float) if name in frame.columns
+                        else np.full(len(frame), np.nan))
+
+            f_close = _col("close")
+            f_dist = _col("dist_high60")
+            f_vol = _col("volume")
+            f_vma = _col("vol_ma20")
+            f_turn = _col("turnover")
+            f_pct20 = _col("pct20")
+            f_hi10, f_lo10 = _col("hi10"), _col("lo10")
+            f_atr = _col("atr14")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                f_vr = np.where(f_vma > 0, f_vol / f_vma, np.nan)
+                f_amp = np.where(f_close > 0, (f_hi10 - f_lo10) / f_close, np.nan)
+                f_atrp = np.where(f_close > 0, f_atr / f_close, np.nan)
             rows, uni_rows = [], []
             # 全市场逐票算前瞻收益：命中行写 signal_scan，全部行写 signal_universe
             # （IC / RankIC / 分位数需要非命中样本做对照，任务书 §7.1/§15.1）
@@ -119,8 +136,14 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
                     lo = win[sym].min() if sym in win.columns else np.nan
                     if not pd.isna(lo) and ref[j]:
                         vals["mae_5d"] = round((float(lo) / ref[j] - 1) * 100, 3)
-                uni_rows.append((d, sym, m, float(ref[j]), vals.get("ret_5d"),
-                                 vals.get("ret_10d"), vals.get("ret_20d"),
+                def _f(arr):
+                    v = arr[j]
+                    return None if pd.isna(v) else float(v)
+
+                uni_rows.append((d, sym, m, float(ref[j]),
+                                 _f(f_close), _f(f_dist), _f(f_vr), _f(f_turn),
+                                 _f(f_pct20), _f(f_amp), _f(f_atrp),
+                                 vals.get("ret_5d"), vals.get("ret_10d"), vals.get("ret_20d"),
                                  vals.get("excess_5d"), vals.get("excess_10d"),
                                  vals.get("excess_20d")))
                 if m:
@@ -132,8 +155,9 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
                                  vals.get("excess_20d"), vals.get("mae_5d"), settled))
             conn.executemany(
                 "INSERT OR REPLACE INTO signal_universe (signal_date, symbol, signal_mask, "
-                "ref_close, ret_5d, ret_10d, ret_20d, excess_5d, excess_10d, excess_20d) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)", uni_rows)
+                "ref_close, close, dist_high60, vol_ratio, turnover_amt, pct20, amp, atr_pct, "
+                "ret_5d, ret_10d, ret_20d, excess_5d, excess_10d, excess_20d) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", uni_rows)
             conn.executemany(
                 "INSERT OR REPLACE INTO signal_scan (signal_date, symbol, signal_mask, strategies, "
                 "n_signals, regime, ref_close, ret_5d, ret_10d, ret_20d, excess_5d, excess_10d, "

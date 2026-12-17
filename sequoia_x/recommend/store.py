@@ -358,11 +358,34 @@ CREATE TABLE IF NOT EXISTS signal_universe (
     symbol TEXT NOT NULL,
     signal_mask INTEGER NOT NULL,
     ref_close REAL,
+    close REAL, dist_high60 REAL, vol_ratio REAL, turnover_amt REAL,
+    pct20 REAL, amp REAL, atr_pct REAL,
     ret_5d REAL, ret_10d REAL, ret_20d REAL,
     excess_5d REAL, excess_10d REAL, excess_20d REAL,
     PRIMARY KEY (signal_date, symbol)
 );
 CREATE INDEX IF NOT EXISTS idx_universe_date ON signal_universe(signal_date);
+
+-- 评分加减分项验证（任务书 §9 / 优化方案 §9.1）
+CREATE TABLE IF NOT EXISTS score_factor_stat (
+    as_of TEXT NOT NULL,
+    window INTEGER NOT NULL,
+    horizon INTEGER NOT NULL,
+    factor TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    n INTEGER,
+    mean_ret REAL,
+    mean_excess REAL,
+    win_rate REAL,
+    ic REAL,
+    verdict TEXT,
+    lift REAL,
+    share REAL,
+    other_excess REAL,
+    weight REAL,
+    created_at TEXT,
+    PRIMARY KEY (as_of, window, horizon, factor, bucket)
+);
 
 -- 样本外评估报告（方案 §13.2 / 阶段5）
 CREATE TABLE IF NOT EXISTS oos_report (
@@ -454,7 +477,14 @@ class Store:
                 "test_key": "TEXT", "validation_status": "TEXT",
                 "validated_at": "TEXT", "validation_json": "TEXT",
             },
-            "signal_universe": {"ref_close": "REAL"},
+            "score_factor_stat": {
+                "lift": "REAL", "share": "REAL", "other_excess": "REAL", "weight": "REAL",
+            },
+            "signal_universe": {
+                "ref_close": "REAL", "close": "REAL", "dist_high60": "REAL",
+                "vol_ratio": "REAL", "turnover_amt": "REAL", "pct20": "REAL",
+                "amp": "REAL", "atr_pct": "REAL",
+            },
         }
         with self._conn() as conn:
             for table, cols in wanted.items():
