@@ -60,7 +60,7 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
     """
     close = engine.bars["close"]
     low = engine.bars["low"]
-    dates_index = list(close.index)
+    dates_index = [pd.Timestamp(ts).strftime("%Y-%m-%d") for ts in close.index]
     pos_of = {d: i for i, d in enumerate(dates_index)}
     as_of_pos = pos_of.get(as_of, len(dates_index) - 1)
     regimes = _regime_by_date(store, start=dates[0] if dates else as_of)
@@ -94,7 +94,8 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
             reg = regimes.get(d, "weak_bull")
             ref = sub["close"].to_numpy(dtype=float)
             rows = []
-            for j, sym in enumerate(sub["symbol"].astype(str)):
+            syms = sub["symbol"].astype(str) if "symbol" in sub.columns else sub.index.astype(str)
+            for j, sym in enumerate(syms):
                 m = int(masks[j])
                 names = [s for s in STRATEGIES if m & BIT[s]]
                 vals: dict[str, float | None] = {}
