@@ -187,6 +187,18 @@ def api_research_notes(limit: int = 9) -> JSONResponse:
     return JSONResponse({"notes": research.latest_research_notes(store, limit=limit)})
 
 
+@app.get("/api/oos-report")
+def api_oos_report() -> JSONResponse:
+    from sequoia_x.core.config import get_settings
+    from sequoia_x.recommend import oos
+    from sequoia_x.recommend.store import Store
+
+    st = get_settings()
+    store = Store(st.db_path, boards_cfg=st.boards)
+    rep = oos.latest_report(store)
+    return JSONResponse(rep or {"recommendation": "insufficient_evidence", "note": "尚未生成评估"})
+
+
 @app.get("/api/health")
 def api_health() -> JSONResponse:
     return JSONResponse({"ok": True, "db": _db()})

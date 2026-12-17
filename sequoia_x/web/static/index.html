@@ -166,8 +166,12 @@
       <div id="fsStats"></div>
     </div>
     <div class="panel" style="margin-top:14px">
-      <h3>研究假设 <span class="note">LLM 提出、待验证；不改交易参数</span></h3>
+      <h3>研究假设 <span class="note">LLM 提出、Python 预注册 IS/OOS 验证；不改交易参数</span></h3>
       <div id="researchNotes"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3>样本外评估 / 上线闸门 <span class="note">时间切分 IS/OOS，建议仅供人工决策</span></h3>
+      <div id="oosReport"></div>
     </div>
     <div class="panel" style="margin-top:14px">
       <h3>最近复盘</h3>
@@ -206,7 +210,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     if (btn.dataset.tab === 'live') { loadLive(); loadStats(); loadPnl(); }
     if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
-    if (btn.dataset.tab === 'llm') { loadPaperOutcomes(); loadFactorStats(); loadResearchNotes(); }
+    if (btn.dataset.tab === 'llm') { loadPaperOutcomes(); loadFactorStats(); loadResearchNotes(); loadOos(); }
   };
 });
 
@@ -472,6 +476,29 @@ async function loadFactorStats() {
   } catch (e) { $('#fsStats').innerHTML = `<div class="note">加载失败：${e}</div>`; }
 }
 
+async function loadOos() {
+  try {
+    const r = await (await fetch('api/oos-report')).json();
+    const recColor = { enable_llm_enhanced: 'pos', disable_llm_enhanced: 'neg',
+                       keep_shadow_only: '', insufficient_evidence: 'note' }[r.recommendation] || '';
+    const v = r.variants || {};
+    const vrows = Object.entries(v).map(([k, x]) => `<tr><td>${k}</td><td>${x.n}</td>
+      <td class="${cls(x.excess)}">${x.excess == null ? '—' : fmtPct(x.excess)}</td>
+      <td>${x.win == null ? '—' : x.win + '%'}</td></tr>`).join('');
+    const tests = Object.entries(r.tests || {}).map(([k, t]) =>
+      `<span class="note">${k}: <b>${t.verdict}</b></span>`).join(' · ');
+    const st = r.stress || {};
+    $('#oosReport').innerHTML = `
+      <div style="margin:6px 0">建议：<b class="${recColor}">${r.recommendation}</b>
+        ${r.edge_pp != null ? ` · keep−rule 超额差 ${fmtPct(r.edge_pp)}` : ''}
+        ${r.discrimination_pp != null ? ` · keep−reject 差 ${fmtPct(r.discrimination_pp)}` : ''}</div>
+      ${tests ? `<div style="margin:6px 0">${tests}</div>` : ''}
+      ${vrows ? `<table><thead><tr><th>组合</th><th>样本</th><th>T+5超额</th><th>胜率</th></tr></thead><tbody>${vrows}</tbody></table>` : '<div class="note">样本外尚无成熟组合样本</div>'}
+      ${st.orders ? `<div class="note" style="margin-top:6px">成交率 ${st.fill_rate}% · 均值 ${fmtPct(st.mean_ret)} · 加 ${st.extra_fee_pp}pp 成本后 ${fmtPct(st.stressed_ret)}</div>` : ''}
+      <div class="note">${r.note || ''}</div>`;
+  } catch (e) { $('#oosReport').innerHTML = `<div class="note">加载失败：${e}</div>`; }
+}
+
 async function loadResearchNotes() {
   try {
     const d = await (await fetch('api/research-notes?limit=6')).json();
@@ -479,7 +506,7 @@ async function loadResearchNotes() {
     if (!notes.length) { $('#researchNotes').innerHTML = '<div class="note">暂无研究假设</div>'; return; }
     $('#researchNotes').innerHTML = notes.map(n => `
       <div class="panel" style="margin:8px 0">
-        <b>${n.note_id}</b> <span class="note">${n.as_of} · ${n.status}</span>
+        <b>${n.note_id}</b> <span class="note">${n.as_of} · ${n.validation_status || n.status}${n.test_key ? ' · ' + n.test_key : ''}</span>
         <div style="margin:6px 0">${n.hypothesis}</div>
         <div class="note">证据：${n.evidence}</div>
         <div class="note">验证：${n.validation_plan}</div>

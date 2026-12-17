@@ -339,7 +339,7 @@ class FeishuNotifier:
         except requests.RequestException as exc:
             logger.error("飞书收盘播报异常：{}".format(exc))
 
-    def send_research_notes(self, as_of, hypotheses, headline, market=None):
+    def send_research_notes(self, as_of, hypotheses, headline, market=None, recommendation=None):
         """每周研究周报：因子统计头条 + LLM 可验证假设。"""
         url = self.settings.get_webhook_url("recommend")
         market = market or {}
@@ -357,10 +357,13 @@ class FeishuNotifier:
         lines.append("**\U0001f4a1 本周研究假设（≤3，待验证）**")
         if hypotheses:
             for h in hypotheses:
-                lines.append("**{}** {}\n证据：{}\n验证：{}".format(
-                    h["note_id"], h["hypothesis"], h["evidence"], h["validation_plan"]))
+                lines.append("**{}** [{}] {}\n证据：{}\n验证：{}".format(
+                    h["note_id"], h.get("validation_status") or "proposed",
+                    h["hypothesis"], h["evidence"], h["validation_plan"]))
         else:
             lines.append("本周无新假设（LLM 未产出或降级）")
+        if recommendation:
+            lines.append("**\U0001f6a6 上线闸门建议**：{}（仅供人工决策）".format(recommendation))
         lines.append("<font color='grey'>{} 研究周报 · 假设不改交易参数，验证通过才考虑上线</font>".format(as_of))
         payload = {
             "msg_type": "interactive",
@@ -381,3 +384,39 @@ class FeishuNotifier:
                 logger.info("飞书研究周报成功 {} 假设{}条".format(as_of, len(hypotheses)))
         except requests.RequestException as exc:
             logger.error("飞书研究周报异常：{}".format(exc))
+
+
+    def send_oos_report(self, as_of, report):
+        """月度样本外评估：A/B + 稳定性 + 压力 + 上线建议。"""
+        url = self.settings.get_webhook_url("recommend")
+        v = report.get("variants", {})
+        lines = ["**\U0001f6a6 上线闸门建议：{}**".format(report.get("recommendation"))]
+        lines.append("**\U0001f4ca 样本外 A/B（T+5 超额）**\n" + "\n".join(
+            "{}：n={} 超额{} 胜率{}".format(
+                k, x["n"],
+                "{:+.2f}%".format(x["excess"]) if x["excess"] is not None else "—",
+                "{}%".format(x["win"]) if x["win"] is not None else "—")
+            for k, x in v.items()))
+        tests = report.get("tests", {})
+        if tests:
+            lines.append("**\U0001f9ea 假设验证**\n" + "\n".join(
+                "{}：{}".format(k, t.get("verdict")) for k, t in tests.items()))
+        st = report.get("stress", {})
+        if st.get("orders"):
+            lines.append("**\U0001f4b0 成交/费用压力**\n成交率{}% · 均值{}% · 加0.2pp成本后{}%".format(
+                st.get("fill_rate"), st.get("mean_ret"), st.get("stressed_ret")))
+        lines.append("<font color='grey'>{} 样本外评估 · 建议不自动改配置，需人工确认</font>".format(as_of))
+        payload = {"msg_type": "interactive", "card": {
+            "header": {"title": {"tag": "plain_text", "content": "\U0001f9ed 样本外评估 | {}".format(as_of)},
+                       "template": "purple"},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": x}} for x in lines]}}
+        try:
+            resp = requests.post(url, data=json.dumps(payload),
+                                 headers={"Content-Type": "application/json"}, timeout=10)
+            rj = resp.json()
+            if resp.status_code != 200 or rj.get("code") != 0:
+                logger.error("飞书OOS报告失败 HTTP={} resp={}".format(resp.status_code, resp.text))
+            else:
+                logger.info("飞书OOS报告成功 {} {}".format(as_of, report.get("recommendation")))
+        except requests.RequestException as exc:
+            logger.error("飞书OOS报告异常：{}".format(exc))

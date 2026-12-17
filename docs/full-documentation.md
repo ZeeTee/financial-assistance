@@ -172,6 +172,7 @@ web/static/index.html   ← 单页看板（ECharts）
 | `signal_scan` | — | **历史信号回扫**：命中位掩码 + T+5/10/20 前瞻收益（大样本） |
 | `factor_stat_snapshot` | — | 因子统计快照（窗口×horizon×因子×状态） |
 | `strategy_research_note` | — | LLM 研究假设（HYP-日期-序号，待验证） |
+| `oos_report` | — | 样本外评估报告 + 上线建议（不自动改配置） |
 | `bt_run/trade/equity/plan` | 25/1985/4726/4726 | 回测数据 |
 
 ### 3.3 数据口径
@@ -543,6 +544,27 @@ evening_review.py
 
 看板「🤖 LLM」tab 新增「历史因子统计」（窗口/horizon/状态可切换）与「研究假设」两个面板。
 
+### 7.7 假设验证生命周期与样本外闸门（`oos`，阶段 4+5）
+
+**阶段 4（假设可追踪）**：LLM 提假设时从**封闭测试集** `TEST_KEYS` 选一个 `test_key`
+（signal_count_monotonic / factor_regime_stability / event_vs_state）。Python 按**预注册标准**
+（`CRITERIA`，实验前写死）跑 IS/OOS，把 `validation_status` 更新为
+validated / rejected / inconclusive，结果存 `validation_json`。**绝不自动改生产配置。**
+
+**阶段 5（样本外评估）**：`oos.split_windows` 做**时间顺序切分**（IS=前120交易日、OOS=最近60，
+不重叠、不用未来信息）。`build_report` 汇总：
+- 三个预注册测试的 IS/OOS 判定；
+- 组合层 A/B：`paper_outcome` 的 rule(可执行) vs llm keep/watch/reject 的 T+5 超额；
+- 稳定性：分月/分 regime + keep 月度超额符号一致性；
+- 成交/费用压力：成交率、未成交/一字板计数、额外 +0.2pp 成本后的收益与胜率。
+
+**上线建议**（预注册阈值）：keep 超额比 rule 高 ≥0.5pp、比 reject 高 ≥2pp、样本≥50、
+月度符号一致≥60% 且≥2 个月 → `enable_llm_enhanced`；keep 明显更差 → `disable_llm_enhanced`；
+样本不足 → `insufficient_evidence`；其余 → `keep_shadow_only`。**建议仅供人工决策。**
+
+任务：每周研究顺带验证假设并生成报告；`scripts/oos_eval.py`（cron 每月 1 日 09:00）独立出报告+飞书。
+看板 LLM tab 新增「样本外评估 / 上线闸门」面板。
+
 ---
 
 ## 8. 看板与 API
@@ -574,6 +596,7 @@ evening_review.py
 | `GET /api/paper-outcomes?signal_date=&limit=` | 多周期跟踪明细（含未成交与被拒绝的股票） |
 | `GET /api/factor-stats?window=&horizon=&regime=&min_n=` | 历史因子统计快照 |
 | `GET /api/research-notes?limit=` | LLM 研究假设列表 |
+| `GET /api/oos-report` | 最新样本外评估报告 + 上线建议 |
 | `GET /api/pnl/daily?limit=N` | 纸上组合逐日盯市收益（含累计 + 最新持仓明细） |
 | `GET /api/health` | 健康检查 |
 
@@ -706,7 +729,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nightly.timer
 ```cron
 0 1 * * *   /path/to/scripts/nightly.sh        >> log/cron.log 2>&1        # 每日计划+复盘+回测
 30 20 * * * /path/to/scripts/close_settle.sh   >> log/cron_close.log 2>&1  # 收盘结算+空仓播报
-0 10 * * 6  /path/to/scripts/weekly_research.sh>> log/cron_research.log 2>&1 # 每周因子研究
+0 10 * * 6  /path/to/scripts/weekly_research.sh>> log/cron_research.log 2>&1 # 每周因子研究+假设验证
+0 9 1 * *   /path/to/scripts/oos_eval.sh       >> log/cron_oos.log 2>&1      # 每月样本外评估
 ```
 
 ### 9.3 看板服务

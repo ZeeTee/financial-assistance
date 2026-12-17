@@ -247,6 +247,19 @@ CREATE TABLE IF NOT EXISTS strategy_research_note (
     evidence TEXT,
     validation_plan TEXT,
     status TEXT DEFAULT 'proposed',
+    test_key TEXT,                  -- 封闭测试集之一，Python 据此跑 IS/OOS
+    validation_status TEXT DEFAULT 'proposed',  -- proposed/validated/rejected/inconclusive
+    validated_at TEXT,
+    validation_json TEXT,
+    created_at TEXT
+);
+
+-- 样本外评估报告（方案 §13.2 / 阶段5）
+CREATE TABLE IF NOT EXISTS oos_report (
+    as_of TEXT PRIMARY KEY,
+    oos_start TEXT,
+    report_json TEXT,
+    recommendation TEXT,
     created_at TEXT
 );
 """
@@ -326,6 +339,10 @@ class Store:
             "paper_outcome": {
                 "mae_5d": "REAL", "mfe_5d": "REAL",
                 "basis": "TEXT", "llm_rank": "INTEGER",
+            },
+            "strategy_research_note": {
+                "test_key": "TEXT", "validation_status": "TEXT",
+                "validated_at": "TEXT", "validation_json": "TEXT",
             },
         }
         with self._conn() as conn:

@@ -19,7 +19,7 @@ import pandas as pd  # noqa: E402
 
 from sequoia_x.core.config import get_settings  # noqa: E402
 from sequoia_x.recommend import factor_analytics as fa  # noqa: E402
-from sequoia_x.recommend import regime, research  # noqa: E402
+from sequoia_x.recommend import oos, regime, research  # noqa: E402
 from sequoia_x.recommend.signals import SignalEngine  # noqa: E402
 from sequoia_x.recommend.store import Store  # noqa: E402
 
@@ -81,6 +81,15 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"[research] LLM 研究降级（统计已保存）：{exc}", flush=True)
 
+    # 阶段4：对带 test_key 的假设跑预注册 IS/OOS 验证，更新状态（不改生产配置）
+    validated = oos.validate_pending(store, as_of)
+    if validated:
+        print("[research] 假设验证: " + ", ".join(
+            f"{v['note_id']}={v['verdict']}" for v in validated), flush=True)
+    report = oos.build_report(store, as_of)
+    oos.save_report(store, as_of, report)
+    print(f"[research] OOS 上线建议: {report['recommendation']}", flush=True)
+
     # 头条：样本达标的单因子，按超额排序
     headline = []
     for k, v in sorted(summary.get("factors", {}).items(),
@@ -95,7 +104,9 @@ def main() -> int:
         try:
             from sequoia_x.notify.feishu import FeishuNotifier
 
-            FeishuNotifier(settings).send_research_notes(as_of, hypotheses, headline, market)
+            FeishuNotifier(settings).send_research_notes(
+                as_of, research.latest_research_notes(store, limit=3), headline, market,
+                recommendation=report["recommendation"])
             print("[research] 研究周报已推送", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[research] 推送失败：{exc}", flush=True)
