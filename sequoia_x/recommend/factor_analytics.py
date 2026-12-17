@@ -87,17 +87,17 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
                 name = c[4:]
                 mask |= (frame[c].fillna(0).astype(int).to_numpy() * BIT[name])
             keep = mask > 0
-            if not keep.any():
-                continue
-            sub = frame.loc[keep]
-            masks = mask[keep]
             reg = regimes.get(d, "weak_bull")
-            ref = sub["close"].to_numpy(dtype=float)
-            rows = []
-            syms = sub["symbol"].astype(str) if "symbol" in sub.columns else sub.index.astype(str)
+            ref = frame["close"].to_numpy(dtype=float) if "close" in frame.columns else None
+            if ref is None:
+                continue
+            syms = (frame["symbol"].astype(str) if "symbol" in frame.columns
+                    else frame.index.astype(str)).to_numpy()
+            rows, uni_rows = [], []
+            # 全市场逐票算前瞻收益：命中行写 signal_scan，全部行写 signal_universe
+            # （IC / RankIC / 分位数需要非命中样本做对照，任务书 §7.1/§15.1）
             for j, sym in enumerate(syms):
-                m = int(masks[j])
-                names = [s for s in STRATEGIES if m & BIT[s]]
+                m = int(mask[j])
                 vals: dict[str, float | None] = {}
                 settled = 0
                 for k in horizons:
@@ -119,11 +119,21 @@ def scan_signal_outcomes(store, engine, dates: list[str], as_of: str,
                     lo = win[sym].min() if sym in win.columns else np.nan
                     if not pd.isna(lo) and ref[j]:
                         vals["mae_5d"] = round((float(lo) / ref[j] - 1) * 100, 3)
-                rows.append((d, sym, m, json.dumps(names), len(names), reg,
-                             float(ref[j]),
-                             vals.get("ret_5d"), vals.get("ret_10d"), vals.get("ret_20d"),
-                             vals.get("excess_5d"), vals.get("excess_10d"), vals.get("excess_20d"),
-                             vals.get("mae_5d"), settled))
+                uni_rows.append((d, sym, m, float(ref[j]), vals.get("ret_5d"),
+                                 vals.get("ret_10d"), vals.get("ret_20d"),
+                                 vals.get("excess_5d"), vals.get("excess_10d"),
+                                 vals.get("excess_20d")))
+                if m:
+                    names = [s for s in STRATEGIES if m & BIT[s]]
+                    rows.append((d, sym, m, json.dumps(names), len(names), reg,
+                                 float(ref[j]),
+                                 vals.get("ret_5d"), vals.get("ret_10d"), vals.get("ret_20d"),
+                                 vals.get("excess_5d"), vals.get("excess_10d"),
+                                 vals.get("excess_20d"), vals.get("mae_5d"), settled))
+            conn.executemany(
+                "INSERT OR REPLACE INTO signal_universe (signal_date, symbol, signal_mask, "
+                "ref_close, ret_5d, ret_10d, ret_20d, excess_5d, excess_10d, excess_20d) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)", uni_rows)
             conn.executemany(
                 "INSERT OR REPLACE INTO signal_scan (signal_date, symbol, signal_mask, strategies, "
                 "n_signals, regime, ref_close, ret_5d, ret_10d, ret_20d, excess_5d, excess_10d, "
@@ -217,6 +227,59 @@ def _metrics(rets: np.ndarray, excess: np.ndarray, mae: np.ndarray,
         "ci95": [round(mean - half, 3), round(mean + half, 3)],
         "low_sample": n < min_samples,
     }
+
+
+def settle_signal_universe(store, as_of: str, horizons: tuple[int, ...] = HORIZONS,
+                           lookback: int = 40) -> int:
+    """批量补结算 signal_universe 近期未成熟收益（pandas 向量化，不逐票查库）。"""
+    days = store.trading_days("2000-01-01", as_of)
+    if not days:
+        return 0
+    start = days[max(0, len(days) - lookback)]
+    with store._conn() as conn:
+        pending = [r[0] for r in conn.execute(
+            "SELECT DISTINCT signal_date FROM signal_universe "
+            "WHERE signal_date>=? AND signal_date<=? AND ret_5d IS NULL", (start, as_of))]
+        if not pending:
+            return 0
+        bars = pd.read_sql(
+            "SELECT symbol,date,close FROM stock_daily WHERE date>=? AND date<=?",
+            conn, params=(start, as_of))
+    if bars.empty:
+        return 0
+    close = bars.pivot(index="date", columns="symbol", values="close")
+    close.index = [str(x) for x in close.index]
+    dates = [d for d in days if start <= d <= as_of]
+    pos = {d: i for i, d in enumerate(dates)}
+    payload = []
+    for d in pending:
+        i = pos.get(d)
+        if i is None or d not in close.index:
+            continue
+        ref = close.loc[d]
+        cols = {}
+        for k in horizons:
+            if i + k >= len(dates):
+                continue
+            td = dates[i + k]
+            if td in close.index:
+                cols[k] = (close.loc[td] / ref - 1) * 100
+        if not cols:
+            continue
+        frame = pd.DataFrame(cols)
+        for sym, row in frame.iterrows():
+            def g(k, row=row):
+                v = row.get(k, np.nan)
+                return None if pd.isna(v) else round(float(v), 3)
+            payload.append((g(5), g(10), g(20), d, str(sym)))
+    if not payload:
+        return 0
+    with store._conn() as conn:
+        conn.executemany(
+            "UPDATE signal_universe SET ret_5d=?, ret_10d=?, ret_20d=? "
+            "WHERE signal_date=? AND symbol=?", payload)
+        conn.commit()
+    return len(payload)
 
 
 def calculate_factor_stats(store, as_of: str, windows: tuple[int, ...] = WINDOWS,

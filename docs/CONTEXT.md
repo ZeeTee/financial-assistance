@@ -124,6 +124,9 @@
 | `recommend/factor_analytics.py` | `scan_signal_outcomes()` / `calculate_factor_stats()` | 历史信号回扫 + 因子统计（位掩码分组，只用成熟样本） |
 | `recommend/research.py` | `analyze_factor_performance()` / `validate_hypotheses()` | LLM 提≤3条可验证假设，Python 校验编号 |
 | `recommend/oos.py` | `run_test()` / `validate_pending()` / `build_report()` | 预注册 IS/OOS 验证 + 样本外评估 + 上线建议（不改配置） |
+| `strategy/core.py` | `StrategyRegistry` / `bootstrap_registry` | 策略统一接口/状态机/参数版本（生产仍读 settings） |
+| `strategy/experiments.py` | `ExperimentManager` / `ExperimentRunner` | 四类实验 + 四层贡献（复用 Simulator） |
+| `strategy/parameter_search.py` / `validation.py` / `report.py` | 参数网格 / IS-OOS 切分 / Markdown 报告 |
 | `recommend/llm_ranker.py` | `LLMRanker.rank_candidates()` | **LLM 二次筛选**：keep/watch/reject + evidence + 受控 risk_flags |
 | `recommend/llm_strategy.py` | 复盘 / 持仓审查 | 旧 generate_plan 保留但 daily.py 已不用 |
 | `backtest/*` | 模拟器与自检 | T+1、一字板、停牌前向填充 |
@@ -210,5 +213,7 @@ crontab: 0 1 * * * /bin/bash .../scripts/nightly.sh
     回扫前瞻收益用 pos+k <= as_of 判定，别用日历日偏移。
 12. **OOS 切分必须时间顺序**：IS 在前 OOS 在后不重叠；验证标准预注册在 oos.CRITERIA，
     不事后挑切点。上线建议只是建议，翻配置必须人工。
-13. **闸门看 `effective_max_exposure_pct` 而不是 `max_exposure_pct`**。前者才是下单用的值；
+13. **实验策略不能进生产**：研究策略只在 `SignalEngine.extra_strategies` 注入，
+    不要注册进 `SIGNAL_REGISTRY`；A/B 必须同 settings 派生（只变 disabled/weights）。
+14. **闸门看 `effective_max_exposure_pct` 而不是 `max_exposure_pct`**。前者才是下单用的值；
     后者是闸门建议值，只用于展示/审计。改闸门逻辑时两处都要看（generate_plan 与 generate_llm_enhanced_plan）。

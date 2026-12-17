@@ -76,6 +76,7 @@
   <button data-tab="attribution">归因</button>
   <button data-tab="live">实盘 / 纸上</button>
   <button data-tab="llm">🤖 LLM 策略</button>
+  <button data-tab="research">🧪 策略研究</button>
   <button data-tab="about">参数与假设</button>
 </nav>
 
@@ -179,6 +180,49 @@
     </div>
   </section>
 
+  <section id="tab-research" class="tab">
+    <div class="panel">
+      <h3>策略注册表 <span class="note">状态：只有 ACTIVE 参与正式推荐；实验策略不会自动上线</span></h3>
+      <div class="filters">
+        <select id="stStatusFilter"><option value="">全部状态</option>
+          <option>ACTIVE</option><option>EXPERIMENTAL</option><option>PAPER</option>
+          <option>DISABLED</option><option>DRAFT</option><option>ARCHIVED</option></select>
+        <input id="stKeyword" placeholder="搜索策略 ID/名称" />
+        <button id="stReload">刷新</button>
+      </div>
+      <div id="strategyTable"></div>
+      <div class="note" id="stParams"></div>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h3>新建实验 <span class="note">统一成交模型与成本；结果只作建议，不改生产</span></h3>
+      <div class="filters">
+        <select id="expType"><option value="single">单策略回测</option>
+          <option value="incremental">加入组合</option>
+          <option value="ablation">剔除策略</option>
+          <option value="weight">权重实验</option>
+          <option value="parameter">参数实验</option></select>
+        <select id="expStrategy"></select>
+        <input id="expStart" placeholder="开始 YYYY-MM-DD" size="12" />
+        <input id="expEnd" placeholder="结束 YYYY-MM-DD" size="12" />
+        <input id="expParams" placeholder='参数 JSON（可选）' size="34" />
+        <button id="expCreate">创建并运行</button>
+      </div>
+      <div class="note">区间默认留空 = 最近 3 个月；加入/剔除的基线默认取当前 ACTIVE 集合。</div>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h3>实验列表</h3>
+      <div class="filters"><button id="expReload">刷新</button><span class="note" id="expHint"></span></div>
+      <div id="expList"></div>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h3>实验详情</h3>
+      <div id="expDetail"><div class="note">在上方列表点「查看」</div></div>
+    </div>
+  </section>
+
   <section id="tab-about" class="tab">
     <div class="panel">
       <h3>口径与假设</h3>
@@ -211,6 +255,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     if (btn.dataset.tab === 'llm') { loadLLM(); }
     if (btn.dataset.tab === 'plan') loadPlanDates();
     if (btn.dataset.tab === 'llm') { loadPaperOutcomes(); loadFactorStats(); loadResearchNotes(); loadOos(); }
+    if (btn.dataset.tab === 'research') { loadStrategies(); loadExperiments(); }
   };
 });
 
@@ -514,6 +559,111 @@ async function loadResearchNotes() {
   } catch (e) { $('#researchNotes').innerHTML = `<div class="note">加载失败：${e}</div>`; }
 }
 
+async function loadStrategies() {
+  const st = $('#stStatusFilter').value, kw = $('#stKeyword').value;
+  try {
+    const d = await (await fetch(`api/strategies?status=${st}&keyword=${encodeURIComponent(kw)}`)).json();
+    const rows = d.strategies || [];
+    $('#strategyTable').innerHTML = `<table><thead><tr>
+      <th>策略</th><th>类别</th><th>版本</th><th>状态</th><th>说明</th><th>操作</th>
+    </tr></thead><tbody>${rows.map(r => `<tr>
+      <td><b>${r.strategy_id}</b><br><span class="note">${r.strategy_name || ''}</span></td>
+      <td>${r.category || '—'}</td><td>${r.version}</td>
+      <td><span class="${r.status === 'ACTIVE' ? 'pos' : 'note'}">${r.status}</span></td>
+      <td class="note">${(r.description || '').slice(0, 40)}</td>
+      <td><button onclick="showParams('${r.strategy_id}')">参数</button>
+          <button onclick="changeStatus('${r.strategy_id}')">改状态</button></td>
+    </tr>`).join('')}</tbody></table>`;
+    const sel = $('#expStrategy');
+    sel.innerHTML = rows.map(r => `<option value="${r.strategy_id}">${r.strategy_id} (${r.status})</option>`).join('');
+  } catch (e) { $('#strategyTable').innerHTML = `<div class="note">加载失败：${e}</div>`; }
+}
+
+async function showParams(id) {
+  const d = await (await fetch(`api/strategies/${id}`)).json();
+  const ps = (d.parameters || [])[0];
+  $('#stParams').innerHTML = `<b>${id}</b> 默认参数：<code>${JSON.stringify(ps ? ps.params : {}, null, 0)}</code>` +
+    ` <span class="note">参数版本 ${ps ? ps.parameter_version : '—'} · hash ${ps ? ps.params_hash : '—'}</span>`;
+}
+
+async function changeStatus(id) {
+  const to = prompt(`把 ${id} 改成什么状态？（DRAFT/EXPERIMENTAL/PAPER/ACTIVE/DISABLED/ARCHIVED）`);
+  if (!to) return;
+  const r = await fetch(`api/strategies/${id}/status`, {method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({status: to, operator: 'web', reason: '看板手动变更'})});
+  const d = await r.json();
+  alert(r.ok ? `${d.strategy_id}: ${d.from} → ${d.to}` : (d.detail || '变更失败'));
+  loadStrategies();
+}
+
+async function loadExperiments() {
+  try {
+    const d = await (await fetch('api/experiments?limit=30')).json();
+    const rows = d.experiments || [];
+    $('#expList').innerHTML = rows.length ? `<table><thead><tr>
+      <th>实验</th><th>类型</th><th>策略</th><th>区间</th><th>状态</th><th>操作</th>
+    </tr></thead><tbody>${rows.map(r => `<tr>
+      <td><span class="note">${r.experiment_id}</span><br>${r.experiment_name || ''}</td>
+      <td>${r.experiment_type}</td><td>${r.strategy_id || '—'}</td>
+      <td class="note">${r.start_date} ~ ${r.end_date}</td>
+      <td class="${r.status === 'COMPLETED' ? 'pos' : (r.status === 'FAILED' ? 'neg' : 'note')}">${r.status}</td>
+      <td><button onclick="showExperiment('${r.experiment_id}')">查看</button>
+          ${r.status === 'PENDING' ? `<button onclick="runExperiment('${r.experiment_id}')">运行</button>` : ''}</td>
+    </tr>`).join('')}</tbody></table>` : '<div class="note">还没有实验</div>';
+  } catch (e) { $('#expList').innerHTML = `<div class="note">加载失败：${e}</div>`; }
+}
+
+async function runExperiment(id) {
+  const r = await fetch(`api/experiments/${id}/run`, {method: 'POST'});
+  const d = await r.json();
+  $('#expHint').textContent = r.ok ? `已提交 ${id}，稍后刷新查看` : (d.detail || '提交失败');
+  setTimeout(loadExperiments, 3000);
+}
+
+async function showExperiment(id) {
+  const [m, c, rep] = await Promise.all([
+    fetch(`api/experiments/${id}/metrics`).then(r => r.json()),
+    fetch(`api/experiments/${id}/contribution`).then(r => r.json()),
+    fetch(`api/experiments/${id}/report`).then(r => r.json())]);
+  const groups = {};
+  (m.metrics || []).forEach(x => { (groups[x.portfolio_name] ||= {})[x.metric_name] = x.metric_value; });
+  const keys = ['total_return_pct','max_drawdown_pct','sharpe','win_rate_pct','profit_factor','trades'];
+  const base = groups.baseline || {}, exp = groups.experiment || {}, delta = groups.delta || {};
+  const table = keys.map(k => `<tr><td>${k}</td>
+    <td class="${cls(base[k])}">${base[k] ?? '—'}</td>
+    <td class="${cls(exp[k])}">${exp[k] ?? '—'}</td>
+    <td class="${cls(delta[k])}">${delta[k] ?? '—'}</td></tr>`).join('');
+  const sv = c.selection_value || {};
+  $('#expDetail').innerHTML = `
+    <div class="note">${id}</div>
+    ${table ? `<table><thead><tr><th>指标</th><th>基线</th><th>实验</th><th>变化</th></tr></thead><tbody>${table}</tbody></table>` : ''}
+    <div style="margin-top:8px">替换 alpha：<b class="${cls(sv.replacement_alpha)}">${sv.replacement_alpha ?? '—'}%</b>
+      · 新增 ${sv.added_n ?? '—'} 只 / 被替换 ${sv.removed_n ?? '—'} 只 · T+${sv.horizon ?? 5}</div>
+    <div class="note" style="margin-top:6px">${c.contribution_summary || ''}</div>
+    ${rep.markdown ? `<details style="margin-top:8px"><summary>Markdown 报告</summary>
+      <pre class="note" style="white-space:pre-wrap">${rep.markdown.replace(/</g,'&lt;')}</pre></details>` : ''}`;
+}
+
+async function createExperiment() {
+  const type = $('#expType').value, sid = $('#expStrategy').value;
+  let params = {};
+  const raw = $('#expParams').value.trim();
+  if (raw) { try { params = JSON.parse(raw); } catch (e) { alert('参数不是合法 JSON'); return; } }
+  const body = {experiment_type: type, strategy_id: sid, params,
+                start_date: $('#expStart').value || undefined,
+                end_date: $('#expEnd').value || undefined};
+  if (type === 'parameter') { body.ranges = params.ranges || params; }
+  const r = await fetch('api/experiments', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const d = await r.json();
+  if (!r.ok) { alert(d.detail || '创建失败'); return; }
+  $('#expHint').textContent = `已创建 ${d.experiment_id}`;
+  await fetch(`api/experiments/${d.experiment_id}/run`, {method: 'POST'});
+  $('#expHint').textContent = `已创建并提交 ${d.experiment_id}，几分钟后刷新`;
+  loadExperiments();
+}
+
 async function loadPaperOutcomes() {
   const h = $('#poHorizon') ? $('#poHorizon').value : '5';
   try {
@@ -592,6 +742,8 @@ async function loadPnl() {
 
 $('#btnRefresh').onclick = loadTrades;
 if ($('#poHorizon')) $('#poHorizon').onchange = loadPaperOutcomes;
+$('#stReload').onclick = loadStrategies; $('#expReload').onclick = loadExperiments;
+$('#stStatusFilter').onchange = loadStrategies; $('#expCreate').onclick = createExperiment;
 ['fsWindow','fsHorizon','fsRegime'].forEach(id => { if ($('#'+id)) $('#'+id).onchange = loadFactorStats; });
 $('#btnCsv').onclick = () => {
   const rows = window._tradeRows || [];

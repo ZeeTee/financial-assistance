@@ -13,7 +13,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -197,6 +197,213 @@ def api_oos_report() -> JSONResponse:
     store = Store(st.db_path, boards_cfg=st.boards)
     rep = oos.latest_report(store)
     return JSONResponse(rep or {"recommendation": "insufficient_evidence", "note": "尚未生成评估"})
+
+
+# ══ 策略研究（任务书 §12）══
+
+def _strategy_ctx():
+    from sequoia_x.recommend.store import Store
+    from sequoia_x.strategy.core import bootstrap_registry
+
+    st = get_settings()
+    store = Store(st.db_path, boards_cfg=st.boards)
+    return st, store, bootstrap_registry(store, st)
+
+
+@app.get("/api/strategies")
+def api_strategies(status: str | None = None, category: str | None = None,
+                   keyword: str | None = None) -> JSONResponse:
+    _, _, reg = _strategy_ctx()
+    rows = reg.list_all()
+    if status:
+        rows = [r for r in rows if r["status"] == status]
+    if category:
+        rows = [r for r in rows if r.get("category") == category]
+    if keyword:
+        kw = keyword.lower()
+        rows = [r for r in rows if kw in r["strategy_id"].lower()
+                or kw in str(r.get("strategy_name", "")).lower()]
+    from sequoia_x.strategy.core import ALL_STATUSES
+
+    return JSONResponse({"strategies": rows, "statuses": list(ALL_STATUSES)})
+
+
+@app.get("/api/strategies/{strategy_id}")
+def api_strategy_detail(strategy_id: str) -> JSONResponse:
+    _, _, reg = _strategy_ctx()
+    try:
+        strat = reg.get(strategy_id)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return JSONResponse({"strategy": reg._row(strat),
+                         "parameters": reg.get_parameters(strategy_id),
+                         "history": reg.status_history(strategy_id)})
+
+
+@app.get("/api/strategies/{strategy_id}/parameters")
+def api_strategy_params(strategy_id: str) -> JSONResponse:
+    _, _, reg = _strategy_ctx()
+    try:
+        return JSONResponse({"parameters": reg.get_parameters(strategy_id)})
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.patch("/api/strategies/{strategy_id}/status")
+def api_strategy_status(strategy_id: str, payload: dict = Body(...)) -> JSONResponse:
+    from sequoia_x.strategy.core import IllegalTransition
+
+    _, _, reg = _strategy_ctx()
+    status = str(payload.get("status") or "")
+    try:
+        res = reg.update_status(strategy_id, status,
+                                operator=str(payload.get("operator") or "human"),
+                                reason=str(payload.get("reason") or ""))
+    except IllegalTransition as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse(res)
+
+
+@app.post("/api/experiments")
+def api_create_experiment(payload: dict = Body(...)) -> JSONResponse:
+    from sequoia_x.strategy.core import ACTIVE, DISABLED
+    from sequoia_x.strategy.experiments import ExperimentManager, ExperimentSpec
+
+    st, store, reg = _strategy_ctx()
+    etype = str(payload.get("experiment_type") or "single")
+    if etype not in ("single", "incremental", "ablation", "weight", "parameter"):
+        raise HTTPException(400, "experiment_type 非法")
+    baseline = payload.get("baseline_strategies")
+    if baseline is None:
+        baseline = [r["strategy_id"] for r in reg.list_all() if r["status"] == ACTIVE]
+    try:
+        spec = ExperimentSpec(
+            experiment_name=str(payload.get("experiment_name") or f"{etype} 实验"),
+            experiment_type=etype,
+            start=str(payload["start_date"]), end=str(payload["end_date"]),
+            strategy_id=payload.get("strategy_id"),
+            strategy_version=payload.get("strategy_version"),
+            params=payload.get("params") or {},
+            baseline_strategies=list(baseline),
+            experiment_strategies=list(payload.get("experiment_strategies") or []),
+            weights=payload.get("weights") or {},
+            initial_cash=payload.get("initial_cash"),
+            portfolio_mode=str(payload.get("portfolio_mode") or "signal_enhance"),
+        )
+        exp_id = ExperimentManager(store, st).create(spec)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(400, f"参数错误: {exc}") from exc
+    return JSONResponse({"experiment_id": exp_id, "status": "PENDING"})
+
+
+@app.get("/api/experiments")
+def api_experiments(limit: int = 50, status: str | None = None) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    _, store, _ = _strategy_ctx()
+    return JSONResponse({"experiments": ExperimentManager(store).list(limit, status)})
+
+
+@app.get("/api/experiments/{experiment_id}")
+def api_experiment_detail(experiment_id: str) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    _, store, _ = _strategy_ctx()
+    exp = ExperimentManager(store).get(experiment_id)
+    if not exp:
+        raise HTTPException(404, "实验不存在")
+    return JSONResponse(exp)
+
+
+@app.get("/api/experiments/{experiment_id}/metrics")
+def api_experiment_metrics(experiment_id: str) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    _, store, _ = _strategy_ctx()
+    return JSONResponse({"metrics": ExperimentManager(store).metrics(experiment_id)})
+
+
+@app.get("/api/experiments/{experiment_id}/contribution")
+def api_experiment_contribution(experiment_id: str) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    _, store, _ = _strategy_ctx()
+    return JSONResponse(ExperimentManager(store).contribution(experiment_id) or {})
+
+
+@app.get("/api/experiments/{experiment_id}/report")
+def api_experiment_report(experiment_id: str) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    _, store, _ = _strategy_ctx()
+    exp = ExperimentManager(store).get(experiment_id)
+    if not exp:
+        raise HTTPException(404, "实验不存在")
+    sid = exp.get("strategy_id") or "portfolio"
+    from sequoia_x.strategy.report import REPORT_ROOT
+
+    path = REPORT_ROOT / sid / experiment_id / "summary.md"
+    return JSONResponse({"markdown": path.read_text(encoding="utf-8") if path.exists() else None,
+                         "path": str(path)})
+
+
+@app.post("/api/experiments/{experiment_id}/run")
+def api_run_experiment(experiment_id: str) -> JSONResponse:
+    import subprocess
+    import sys
+
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    st, store, _ = _strategy_ctx()
+    exp = ExperimentManager(store).get(experiment_id)
+    if not exp:
+        raise HTTPException(404, "实验不存在")
+    if exp["status"] == "RUNNING":
+        raise HTTPException(409, "实验正在运行")
+    script = Path(__file__).resolve().parents[2] / "scripts" / "run_experiment.py"
+    subprocess.Popen([sys.executable, str(script), "--experiment-id", experiment_id],
+                     cwd=str(script.parent.parent), stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return JSONResponse({"experiment_id": experiment_id, "status": "RUNNING"})
+
+
+@app.post("/api/experiments/{experiment_id}/cancel")
+def api_cancel_experiment(experiment_id: str) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager
+
+    _, store, _ = _strategy_ctx()
+    mgr = ExperimentManager(store)
+    exp = mgr.get(experiment_id)
+    if not exp:
+        raise HTTPException(404, "实验不存在")
+    if exp["status"] == "RUNNING":
+        raise HTTPException(409, "运行中的实验无法取消（等它结束）")
+    mgr._set_status(experiment_id, "CANCELLED")
+    return JSONResponse({"experiment_id": experiment_id, "status": "CANCELLED"})
+
+
+@app.post("/api/experiments/parameter-search")
+def api_parameter_search(payload: dict = Body(...)) -> JSONResponse:
+    from sequoia_x.strategy.experiments import ExperimentManager, ExperimentSpec
+
+    st, store, reg = _strategy_ctx()
+    try:
+        spec = ExperimentSpec(
+            experiment_name=str(payload.get("experiment_name") or "参数实验"),
+            experiment_type="parameter",
+            start=str(payload["start_date"]), end=str(payload["end_date"]),
+            strategy_id=str(payload["strategy_id"]),
+            params={"ranges": payload.get("ranges") or {},
+                    "max_combos": int(payload.get("max_combos") or 6)},
+            baseline_strategies=[str(payload["strategy_id"])],
+            initial_cash=payload.get("initial_cash"),
+        )
+        exp_id = ExperimentManager(store, st).create(spec)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(400, f"参数错误: {exc}") from exc
+    return JSONResponse({"experiment_id": exp_id, "status": "PENDING"})
 
 
 @app.get("/api/health")

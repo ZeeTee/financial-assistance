@@ -150,7 +150,9 @@ def build_candidate_pool(
     frame, fstats = filter_frame(snap.frame, meta, as_of)
 
     disabled = scoring.parse_strategies(getattr(settings, "disabled_strategies", ""))
-    scored = scoring.attach_meta(scoring.score_frame(frame, disabled=disabled), meta)
+    weights = scoring.parse_weights(getattr(settings, "strategy_weights", ""))
+    scored = scoring.attach_meta(
+        scoring.score_frame(frame, disabled=disabled, weights_override=weights), meta)
 
     # 冷却期：刚清仓的标的 N 个交易日内不再买回
     cooldown = int(getattr(settings, "reentry_cooldown_days", 0) or 0)

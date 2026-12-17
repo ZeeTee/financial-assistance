@@ -41,3 +41,6 @@ data/*.db-shm
 data/plans/
 data/reports/
 data/bt/
+
+# 实验产物（可随时重新生成）
+reports/experiments/

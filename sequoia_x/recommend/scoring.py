@@ -17,10 +17,29 @@ _LEGACY_WEIGHT_MAP = {
     "breakout_60": "breakout_60",
 }
 
-def _get_strategy_weights(disabled: set[str] | None = None) -> dict[str, float]:
-    """从信号注册表获取权重，兼容旧列名。"""
+def parse_weights(raw: str | None) -> dict[str, float]:
+    """解析权重覆盖 JSON；非法输入返回空（不改变默认口径）。"""
+    if not raw:
+        return {}
+    try:
+        import json
+
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float))}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _get_strategy_weights(disabled: set[str] | None = None,
+                          override: dict[str, float] | None = None) -> dict[str, float]:
+    """从信号注册表获取权重，兼容旧列名；override 优先。"""
     from sequoia_x.recommend.signal_base import get_signal_weights
     weights = get_signal_weights(disabled)
+    # 覆盖项允许新增键（研究策略不在 SIGNAL_REGISTRY）；只对存在 hit_ 列的名字生效
+    for k, v in (override or {}).items():
+        weights[k] = float(v)
     # 补充旧列名映射（features 表可能用旧名）
     for old, new in _LEGACY_WEIGHT_MAP.items():
         if new in weights and old not in weights:
@@ -39,7 +58,8 @@ def parse_strategies(raw: str | None) -> set[str]:
     return {x.strip() for x in str(raw).replace("，", ",").split(",") if x.strip()}
 
 
-def score_frame(frame: pd.DataFrame, disabled: set[str] | None = None) -> pd.DataFrame:
+def score_frame(frame: pd.DataFrame, disabled: set[str] | None = None,
+                weights_override: dict[str, float] | None = None) -> pd.DataFrame:
     """给快照加 ``score`` / ``strategies`` / ``hits`` 三列。
 
     Args:
@@ -50,7 +70,7 @@ def score_frame(frame: pd.DataFrame, disabled: set[str] | None = None) -> pd.Dat
 
     out = frame.copy()
     off = disabled or set()
-    weights = _get_strategy_weights(off)
+    weights = _get_strategy_weights(off, weights_override)
     hit_cols = {f"hit_{k}": v for k, v in weights.items() if f"hit_{k}" in out.columns}
 
     base = pd.Series(0.0, index=out.index)
@@ -77,12 +97,16 @@ def score_frame(frame: pd.DataFrame, disabled: set[str] | None = None) -> pd.Dat
     out.loc[amp > 0.15, "score"] -= 0.2              # 近期振幅过大
     out.loc[out.get("close", 1.0) < 2.0, "score"] -= 0.5     # 低价股
 
-    names = {c[4:] for c in hit_cols}
+    if not hit_cols:
+        # 没有可用权重列（例如单策略实验把所有注册信号都禁用了）→ 零分，
+        # 由后续入选门槛自然过滤；不抛异常，避免打断实验。
+        out["strategies"] = [[] for _ in range(len(out))]
+        out["hits"] = 0
+        return out
     out["strategies"] = out.apply(
         lambda r: [c[4:] for c in hit_cols if bool(r.get(c, False))], axis=1
     )
     out["hits"] = out.apply(lambda r: len(r["strategies"]), axis=1)
-    assert names  # 保证权重表与信号列没有完全错位（空列表说明列名变了）
     return out
 
 

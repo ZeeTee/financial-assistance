@@ -254,6 +254,116 @@ CREATE TABLE IF NOT EXISTS strategy_research_note (
     created_at TEXT
 );
 
+-- ══ 策略管理与实验（任务书 §11）══
+CREATE TABLE IF NOT EXISTS strategy_registry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id TEXT NOT NULL,
+    strategy_name TEXT,
+    version TEXT NOT NULL,
+    category TEXT,
+    status TEXT NOT NULL DEFAULT 'DRAFT',
+    description TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(strategy_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS strategy_parameters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id TEXT NOT NULL,
+    strategy_version TEXT NOT NULL,
+    parameter_version TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    is_default INTEGER DEFAULT 0,
+    created_at TEXT,
+    UNIQUE(strategy_id, strategy_version, parameter_version)
+);
+
+CREATE TABLE IF NOT EXISTS strategy_status_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id TEXT NOT NULL,
+    strategy_version TEXT,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    operator TEXT DEFAULT 'system',
+    reason TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS strategy_experiments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    experiment_id TEXT NOT NULL UNIQUE,
+    experiment_name TEXT,
+    experiment_type TEXT NOT NULL,
+    portfolio_mode TEXT DEFAULT 'signal_enhance',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    strategy_id TEXT,
+    strategy_version TEXT,
+    params_json TEXT,
+    baseline_config_json TEXT,
+    experiment_config_json TEXT,
+    start_date TEXT,
+    end_date TEXT,
+    initial_cash REAL,
+    benchmark TEXT DEFAULT 'sh.000300',
+    cost_model_json TEXT,
+    backtest_config_json TEXT,
+    code_commit TEXT,
+    data_snapshot TEXT,
+    created_at TEXT,
+    started_at TEXT,
+    completed_at TEXT,
+    error_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS strategy_experiment_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    experiment_id TEXT NOT NULL,
+    portfolio_name TEXT NOT NULL,
+    metric_name TEXT NOT NULL,
+    metric_value REAL,
+    period TEXT DEFAULT 'all'
+);
+
+CREATE TABLE IF NOT EXISTS strategy_signal_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id TEXT NOT NULL,
+    strategy_version TEXT,
+    symbol TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    signal_type TEXT,
+    strength REAL,
+    features_json TEXT,
+    params_hash TEXT,
+    UNIQUE(strategy_id, strategy_version, symbol, trade_date, params_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_sig_hist_strategy ON strategy_signal_history(strategy_id, trade_date);
+CREATE INDEX IF NOT EXISTS idx_sig_hist_symbol ON strategy_signal_history(symbol, trade_date);
+
+CREATE TABLE IF NOT EXISTS strategy_contribution (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    experiment_id TEXT NOT NULL,
+    strategy_id TEXT,
+    standalone_metrics_json TEXT,
+    incremental_metrics_json TEXT,
+    selection_value_json TEXT,
+    overlap_metrics_json TEXT,
+    contribution_summary TEXT
+);
+
+-- 全市场逐日快照（IC/RankIC/分位数需要非命中样本做对照）
+CREATE TABLE IF NOT EXISTS signal_universe (
+    signal_date TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    signal_mask INTEGER NOT NULL,
+    ref_close REAL,
+    ret_5d REAL, ret_10d REAL, ret_20d REAL,
+    excess_5d REAL, excess_10d REAL, excess_20d REAL,
+    PRIMARY KEY (signal_date, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_universe_date ON signal_universe(signal_date);
+
 -- 样本外评估报告（方案 §13.2 / 阶段5）
 CREATE TABLE IF NOT EXISTS oos_report (
     as_of TEXT PRIMARY KEY,
@@ -344,6 +454,7 @@ class Store:
                 "test_key": "TEXT", "validation_status": "TEXT",
                 "validated_at": "TEXT", "validation_json": "TEXT",
             },
+            "signal_universe": {"ref_close": "REAL"},
         }
         with self._conn() as conn:
             for table, cols in wanted.items():

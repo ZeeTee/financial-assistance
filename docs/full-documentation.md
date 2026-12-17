@@ -173,6 +173,11 @@ web/static/index.html   ← 单页看板（ECharts）
 | `factor_stat_snapshot` | — | 因子统计快照（窗口×horizon×因子×状态） |
 | `strategy_research_note` | — | LLM 研究假设（HYP-日期-序号，待验证） |
 | `oos_report` | — | 样本外评估报告 + 上线建议（不自动改配置） |
+| `strategy_registry` / `strategy_parameters` | — | 策略注册（状态/版本）+ 参数版本与哈希 |
+| `strategy_status_history` | — | 状态变更留痕 |
+| `strategy_experiments` / `strategy_experiment_metrics` | — | 实验主表与指标（A/B/delta） |
+| `strategy_contribution` | — | 四层贡献结果 |
+| `signal_universe` | — | 全市场逐日快照（IC/RankIC 需要非命中对照） |
 | `bt_run/trade/equity/plan` | 25/1985/4726/4726 | 回测数据 |
 
 ### 3.3 数据口径
@@ -597,6 +602,18 @@ validated / rejected / inconclusive，结果存 `validation_json`。**绝不自�
 | `GET /api/factor-stats?window=&horizon=&regime=&min_n=` | 历史因子统计快照 |
 | `GET /api/research-notes?limit=` | LLM 研究假设列表 |
 | `GET /api/oos-report` | 最新样本外评估报告 + 上线建议 |
+| `GET /api/strategies?status=&keyword=` | 策略列表 |
+| `GET /api/strategies/{id}` | 策略详情 + 参数 + 状态历史 |
+| `PATCH /api/strategies/{id}/status` | 变更状态（校验流转，记历史） |
+| `POST /api/experiments` | 创建实验（single/incremental/ablation/weight/parameter） |
+| `POST /api/experiments/{id}/run` | 后台执行实验 |
+| `GET /api/experiments?limit=&status=` | 实验列表 |
+| `GET /api/experiments/{id}` | 实验详情 |
+| `GET /api/experiments/{id}/metrics` | 实验指标（baseline/experiment/delta） |
+| `GET /api/experiments/{id}/contribution` | 四层贡献 |
+| `GET /api/experiments/{id}/report` | Markdown 报告 |
+| `POST /api/experiments/{id}/cancel` | 取消（运行中不可取消） |
+| `POST /api/experiments/parameter-search` | 参数实验 |
 | `GET /api/pnl/daily?limit=N` | 纸上组合逐日盯市收益（含累计 + 最新持仓明细） |
 | `GET /api/health` | 健康检查 |
 
@@ -780,6 +797,113 @@ sudo systemctl enable --now sequoia-dashboard
 详细：[strategy-v2.md](strategy-v2.md)
 
 ---
+
+## 10.5 策略管理与组合优化（任务书 §4–§15）
+
+目标：新增一个策略后，系统能回答「它自身有效吗、加入组合后整体变好了吗、它与现有策略互补吗」，
+且**实验与生产严格隔离**。核心原则：不推翻现有架构、复用现有回测、实验策略不自动上线。
+
+### 10.5.1 模块
+
+| 文件 | 职责 |
+|---|---|
+| `sequoia_x/strategy/core.py` | `BaseStrategy` / `StrategySignal` / 状态机 / `StrategyRegistry` / 参数版本 / `bootstrap_registry` |
+| `sequoia_x/strategy/builtin.py` | 研究用策略（`breakout_quality`），**不注册到 SIGNAL_REGISTRY**，生产不加载 |
+| `sequoia_x/strategy/analytics.py` | IC / Rank IC / 命中对比 / 分 regime 分月 / Jaccard 重叠 / 组合指标 |
+| `sequoia_x/strategy/experiments.py` | `ExperimentSpec` / `ExperimentRunner` / `ExperimentManager`（四类实验 + 落库） |
+| `sequoia_x/strategy/parameter_search.py` | 网格（有上限）、IS/OOS、邻域稳定性 |
+| `sequoia_x/strategy/validation.py` | 时间切分、滚动窗口、费用×2 压力 |
+| `sequoia_x/strategy/report.py` | Markdown 报告 + metrics/config/equity/trades 落盘 |
+| `scripts/strategy_experiment.py` | CLI：创建并运行（验收流程） |
+| `scripts/run_experiment.py` | 执行已创建实验（API 后台调用） |
+
+### 10.5.2 统一接口与状态
+
+所有策略实现 `BaseStrategy`：`get_default_params / validate_params / generate_signals / get_metadata`，
+输出统一 `StrategySignal`（`signal_type` 只能是 BUY/WATCH/NONE，`strength` 统一 0–100）。
+现有 16 个信号通过 `SignalStrategyAdapter` 适配，**信号逻辑零改动**。
+
+状态机：`DRAFT → EXPERIMENTAL → PAPER → ACTIVE → DISABLED/ARCHIVED`，非法流转抛
+`IllegalTransition`，全部变更写 `strategy_status_history`。生产推荐仍由
+`settings.disabled_strategies` 驱动（不破坏每日流程），注册中心通过
+`sync_from_config` 对齐并报告漂移；**实验策略不会自动变成 ACTIVE**。
+
+参数：默认参数落 `strategy_parameters`（`p001`），每套参数有 `params_hash`（sha256 前 16 位），
+历史实验可回溯当时参数。
+
+### 10.5.3 四类实验
+
+| 类型 | 做什么 | 关键输出 |
+|---|---|---|
+| `single` | 单策略独立回测 + 信号统计 | 组合收益/回撤/夏普 + IC/RankIC/命中对比 |
+| `incremental` | 基线 A vs 基线+新策略 B | 收益/回撤/夏普差 + 增量选股价值 + 重叠 |
+| `ablation` | 基线 A vs 移除某策略 B | 该策略是否真有增量 |
+| `weight` | 同策略集不同权重 | 权重敏感性 |
+| `parameter` | 参数网格 + IS/OOS + 邻域 | 次优组合、稳定性，不只报最优 |
+
+**组合模式**：第一版只实现 `signal_enhance`（新策略只参与候选筛选/排序/评分，
+仓位与交易规则不变），并在实验记录中显式标注 `portfolio_mode`，不与独立组合模式混比。
+
+**统一口径**：所有 A/B 共用同一 `settings` 派生配置——股票池、区间、资金、成交模型、
+成本、闸门、风险预算、槽位完全一致；策略集通过 `disabled_strategies` 注入，
+权重通过 `strategy_weights`（JSON）注入。两项都不改变生产默认值。
+
+### 10.5.4 四层贡献（§7）
+
+1. **独立预测能力**：`signal_universe` 全市场快照上按日算 IC / Rank IC / IC_IR，
+   命中 vs 未命中的 T+5/10/20 均值与 lift、命中胜率，另给分 regime、分月。
+2. **组合增量收益**：`compare_metrics` 输出 baseline/experiment/delta；
+   回撤改善用绝对值 `abs(base_dd) - abs(exp_dd)`，避免负号混淆。
+3. **增量选股价值**：逐日对比两套 `plans` 的持仓，
+   `replacement_alpha = mean(新增股票 T+5) − mean(被替换股票 T+5)`。
+4. **互补性**：`Jaccard`、`P(B|A)`、同时命中数；高相关不等于无用，需结合未来收益看。
+
+### 10.5.5 报告与产物
+
+`reports/experiments/<strategy_id>/<experiment_id>/` 下生成
+`summary.md`、`metrics.json`、`config.json`、`equity*.csv`、`trades.csv`。
+报告含：基本信息（含 commit / 数据快照 / 成本模型）、单策略表现、组合增量、增量选股、
+互补性、稳定性与压力、结论（保留 / 观察 / 拒绝，人工勾选）。
+
+### 10.5.6 使用
+
+```bash
+# 单策略（研究策略带参数）
+.venv/bin/python scripts/strategy_experiment.py --type single \
+    --strategy breakout_quality --start 2026-09-01 --end 2026-12-16 \
+    --params '{"breakout_period":20,"volume_ratio":1.5,"min_rps":85,"max_atr_pct":0.08}'
+# 加入组合（基线默认=当前 ACTIVE 集合）
+.venv/bin/python scripts/strategy_experiment.py --type incremental --strategy breakout_quality
+# 剔除 / 权重 / 参数网格
+.venv/bin/python scripts/strategy_experiment.py --type ablation --strategy rps
+.venv/bin/python scripts/strategy_experiment.py --type weight --weight rps=1.2 --weight turtle=0.8
+.venv/bin/python scripts/strategy_experiment.py --type parameter --strategy breakout_quality \
+    --ranges '{"breakout_period":[10,20,30],"min_rps":[75,85]}' --max-combos 6
+```
+
+看板新增「🧪 策略研究」：策略注册表（搜索/筛选/看参数/改状态）、新建实验、实验列表与详情。
+
+### 10.5.7 实测（2026-09-01 ~ 2026-12-16，deep_bear 区间）
+
+| 实验 | 结果 |
+|---|---|
+| 单策略 `breakout_quality`（默认参数） | 64 笔，收益 -6.04%，回撤 -9.77%，夏普 -2.05，**超额 +7.32%**（基准 -13.36%） |
+| 加入组合（基线 6 个 ACTIVE + 该策略） | 收益 -8.60% → -8.80%（-0.20pp）、回撤 -10.11% → -11.21%（恶化 1.10pp）、夏普 -3.20 → -3.36 |
+| 增量选股价值 | 新增 21 只 / 被替换 20 只，新增均值 -1.77% vs 被替换 -0.37%，**替换 alpha -1.40%** |
+
+结论：该策略在本区间**没有组合增量价值**（负替换 alpha、回撤恶化），
+按准入规则不应进入 PAPER。这正是平台要回答的问题——单策略"能选出股票"
+不等于"加入后系统变好"。
+
+### 10.5.8 测试与边界
+
+- 测试：`tests/test_strategy_core.py`（接口/状态机/参数）、`test_experiments_unit.py`
+  （指标/网格/切分/报告/落库）、`test_strategy_api.py`（API 与状态流转）。
+- 已知限制：独立策略组合模式（模式二）未实现；block bootstrap 未做；
+  研究策略目前只有 `breakout_quality`；单次实验需加载引擎（约 2–4 分钟），
+  长区间建议后台运行。
+- 禁止项（任务书 §22.5）已落实：不改历史成交假设、不用未来数据、不只报最优参数、
+  不把样本内当样本外、不让 LLM 评分当统计证据、不自动切换生产策略、不覆盖历史实验。
 
 ## 11. 部署与运维
 

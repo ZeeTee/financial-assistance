@@ -61,11 +61,16 @@ class SignalEngine:
     def __init__(
         self, store, load_start: str, symbols: list[str] | None = None,
         disabled: set[str] | None = None,
+        extra_strategies: list | None = None,
     ) -> None:
         self.store = store
         self.load_start = load_start
         self._symbols = symbols
         self._disabled = disabled or set()
+        # 研究用额外策略（BaseStrategy，带可调参数）；生产恒为 None
+        self.extra_strategies = list(extra_strategies or [])
+        # 每个策略的参数覆盖：{strategy_id: {...}}
+        self.strategy_params: dict[str, dict] = {}
         self._loaded = False
         self.dates: pd.DatetimeIndex = pd.DatetimeIndex([])
 
@@ -212,10 +217,19 @@ class SignalEngine:
         hit_results: dict[str, pd.Series] = {}
         for sig in signals:
             try:
+                sig.params = self.strategy_params.get(sig.name, {})
                 result = sig.compute(ctx)
                 hit_results[f"hit_{sig.name}"] = result.fillna(False).astype(bool)
             except Exception:
                 hit_results[f"hit_{sig.name}"] = pd.Series(False, index=cols)
+        # 研究用策略：同样产出 hit_* 列，参与打分与回测；生产不注入
+        for strat in self.extra_strategies:
+            try:
+                hits = strat.compute_hits(ctx, self.strategy_params.get(strat.strategy_id, {}))
+                hit_results[f"hit_{strat.strategy_id}"] = pd.Series(
+                    hits, index=cols).fillna(False).astype(bool)
+            except Exception:
+                hit_results[f"hit_{strat.strategy_id}"] = pd.Series(False, index=cols)
 
         # 构建输出 frame（保持向后兼容的列顺序）
         last = ctx.last

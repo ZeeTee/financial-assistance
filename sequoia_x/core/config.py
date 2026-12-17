@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # 回测/实盘初始资金
     initial_cash: float = 100_000.0
     # ── 策略基线（阶段 0：基线冻结）──
+    # 策略权重覆盖（JSON: {"rps": 1.2, "turtle": 0.8}）；空=使用注册表默认权重。
+    # 仅实验/权重实验使用；生产默认留空，避免影响既有口径。
+    strategy_weights: str = ""
     # 线上实际启用的信号集合 = 注册表全部信号 − disabled_strategies。
     #
     # 默认值对应历史 3 年回测验证过的基线（bt_run #25, v1_3y, +13.48%），
